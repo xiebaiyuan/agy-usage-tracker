@@ -44,10 +44,18 @@ export interface ParseTranscriptOptions {
   tzOffsetMinutes?: number;
 }
 
+export interface InferredTranscriptMeta {
+  role: ConversationRole;
+  workspace: string;
+  title: string;
+  hasUserInput: boolean;
+}
+
 export interface ParseTranscriptResult {
   events: UsageEvent[];
   malformedLines: number;
   totalLines: number;
+  inferredMeta: InferredTranscriptMeta;
 }
 
 interface ZonedDateParts {
@@ -350,8 +358,211 @@ function toNonNegativeInt(value: unknown): number {
   return Math.floor(value);
 }
 
+const INFER_SKIP_DIRS = new Set([
+  ".gemini",
+  ".claude",
+  ".codex",
+  ".config",
+  ".cache",
+  ".local",
+  ".npm",
+  "tmp",
+  "var",
+  "private",
+  "usr",
+  "opt",
+  "etc",
+  "system",
+  "library",
+  "applications",
+  "downloads",
+  "node_modules",
+]);
+
+const INFER_CONTAINER_DIRS = new Set([
+  "workspace",
+  "workspaces",
+  "github",
+  "gitlab",
+  "projects",
+  "project",
+  "repos",
+  "repo",
+  "code",
+  "src",
+  "dev",
+  "work",
+  "git",
+  "sites",
+  "apps",
+]);
+
+const DIRECT_PATH_ARG_KEYS = [
+  "Cwd",
+  "cwd",
+  "Path",
+  "path",
+  "TargetFile",
+  "SearchPath",
+  "DirectoryPath",
+] as const;
+
+const COMMAND_LINE_PATH_RE =
+  /(?:\/(?:Users|home)\/[^\s"'`<>|;&()]+|[A-Za-z]:[\\/][^\s"'`<>|;&()]+)/g;
+
+const NON_WORKSPACE_FILE_EXT_RE =
+  /\.(?:txt|md|json|jsonl|log|sh|zsh|bash|py|ts|tsx|js|jsx|mjs|cjs|png|jpe?g|gif|svg|webp|pdf|html?|css|db|sqlite|zip|tar|gz|yaml|yml|toml|ini|env|lock)$/i;
+
+const TITLE_MAX_LEN = 48;
+
+function truncateTitle(raw: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  if (collapsed.length <= TITLE_MAX_LEN) return collapsed;
+  return `${collapsed.slice(0, TITLE_MAX_LEN - 1).trimEnd()}…`;
+}
+
+function extractTitleFromUserInput(content: unknown): string {
+  if (typeof content !== "string" || !content.trim()) return "";
+  // Remove XML-style wrapper tags such as <USER_REQUEST>...</USER_REQUEST>
+  const stripped = content.replace(/<\/?[A-Za-z][A-Za-z0-9_:-]*(?:\s[^>]*)?>/g, "\n");
+  const lines = stripped.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const cleaned = rawLine.replace(/\s+/g, " ").trim();
+    if (!cleaned || /^[-=*_#`~]+$/.test(cleaned)) continue;
+    return truncateTitle(cleaned);
+  }
+  return "";
+}
+
 /**
- * Parse a single transcript.jsonl text buffer into normalized UsageEvent[].
+ * Infer a readable project/workspace directory name from a local file or directory path
+ * (supports macOS `/Users/...`, Linux `/home/...`, and Windows `C:\...`).
+ * Returns null for system, temporary, config, or container-only paths.
+ */
+export function inferWorkspaceFromPath(rawPath: string): string | null {
+  if (typeof rawPath !== "string") return null;
+  let cleaned = rawPath.trim();
+  if (!cleaned) return null;
+
+  cleaned = cleaned
+    .replace(/^["'`]+|["'`,;:)\]]+$/g, "")
+    .replace(/^file:\/\/(?:localhost)?/i, "");
+
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    // Keep raw path if percent-encoding is malformed
+  }
+
+  cleaned = cleaned.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+  if (!cleaned) return null;
+
+  const isWinAbs = /^[A-Za-z]:\//.test(cleaned);
+  const isUnixAbs = cleaned.startsWith("/");
+  if (!isWinAbs && !isUnixAbs) return null;
+
+  const rawSegments = cleaned.split("/").filter(Boolean);
+  if (rawSegments.length === 0) return null;
+
+  let startIdx = 0;
+  if (isWinAbs) {
+    // Strip drive letter (e.g. "C:")
+    startIdx = 1;
+    // Strip "Users/<username>" if present
+    if (
+      rawSegments.length > startIdx + 2 &&
+      rawSegments[startIdx].toLowerCase() === "users"
+    ) {
+      startIdx += 2;
+    }
+  } else {
+    const firstLower = rawSegments[0].toLowerCase();
+    if (INFER_SKIP_DIRS.has(firstLower)) {
+      return null;
+    }
+    if (
+      (firstLower === "users" || firstLower === "home") &&
+      rawSegments.length >= 2
+    ) {
+      startIdx = 2;
+    }
+  }
+
+  const rest = rawSegments.slice(startIdx);
+  if (rest.length === 0) return null;
+
+  // Walk past consecutive code container directories (e.g. workspace/github/<repo>)
+  let idx = 0;
+  let passedContainer = false;
+  while (idx < rest.length) {
+    const seg = rest[idx];
+    const lower = seg.toLowerCase();
+    if (INFER_SKIP_DIRS.has(lower) || seg.startsWith(".")) {
+      return null;
+    }
+    if (INFER_CONTAINER_DIRS.has(lower)) {
+      passedContainer = true;
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= rest.length) return null;
+
+  const candidate = rest[idx];
+  const candidateLower = candidate.toLowerCase();
+  if (
+    !candidate ||
+    candidate === "." ||
+    candidate === ".." ||
+    candidate.startsWith(".") ||
+    INFER_SKIP_DIRS.has(candidateLower) ||
+    INFER_CONTAINER_DIRS.has(candidateLower)
+  ) {
+    return null;
+  }
+
+  // Avoid mistaking a standalone file directly inside $HOME (without a container dir) as a workspace
+  const isLastSegment = idx === rest.length - 1;
+  if (isLastSegment && !passedContainer && NON_WORKSPACE_FILE_EXT_RE.test(candidate)) {
+    return null;
+  }
+
+  return candidate;
+}
+
+function parseToolCallArgs(rawArgs: unknown): Record<string, unknown> | null {
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function recordWorkspaceHit(counts: Map<string, number>, rawPath: string): void {
+  const ws = inferWorkspaceFromPath(rawPath);
+  if (ws) {
+    counts.set(ws, (counts.get(ws) ?? 0) + 1);
+  }
+}
+
+/**
+ * Parse a single transcript.jsonl text buffer into normalized UsageEvent[]
+ * and locally inferred fallback metadata (role, workspace, concise title).
  * - Malformed JSON lines are counted and skipped safely.
  * - Only token-bearing entries are emitted.
  * - CHECKPOINT entries without a model have `modelFamily: "checkpoint"` and inherit
@@ -372,6 +583,12 @@ export function parseTranscriptJsonl(
 
   const modelTokenTotals = new Map<string, { tokens: number; count: number }>();
 
+  // Local metadata inference state (never retains raw conversation body)
+  let hasUserInput = false;
+  let firstUserTitle = "";
+  let firstFocusTitle = "";
+  const workspaceCounts = new Map<string, number>();
+
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -388,6 +605,47 @@ export function parseTranscriptJsonl(
     } catch {
       malformedLines += 1;
       continue;
+    }
+
+    const recordType = typeof record.type === "string" ? record.type.trim() : "";
+    if (recordType === "USER_INPUT") {
+      hasUserInput = true;
+      if (!firstUserTitle) {
+        firstUserTitle = extractTitleFromUserInput(record.content);
+      }
+    }
+
+    if (Array.isArray(record.tool_calls)) {
+      for (const tc of record.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        const toolCall = tc as Record<string, unknown>;
+        const args = parseToolCallArgs(toolCall.args ?? toolCall.arguments);
+        if (!args) continue;
+
+        if (
+          !firstFocusTitle &&
+          toolCall.name === "update_focus" &&
+          typeof args.focus === "string"
+        ) {
+          firstFocusTitle = truncateTitle(args.focus);
+        }
+
+        for (const key of DIRECT_PATH_ARG_KEYS) {
+          const val = args[key];
+          if (typeof val === "string" && val.length > 0) {
+            recordWorkspaceHit(workspaceCounts, val);
+          }
+        }
+
+        const cmdLine = args.CommandLine;
+        if (typeof cmdLine === "string" && cmdLine.length > 0) {
+          COMMAND_LINE_PATH_RE.lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = COMMAND_LINE_PATH_RE.exec(cmdLine)) !== null) {
+            recordWorkspaceHit(workspaceCounts, match[0]);
+          }
+        }
+      }
     }
 
     const inputTokens = toNonNegativeInt(record.input_tokens);
@@ -407,10 +665,7 @@ export function parseTranscriptJsonl(
       continue;
     }
 
-    const eventType =
-      typeof record.type === "string" && record.type.trim().length > 0
-        ? record.type.trim()
-        : "UNKNOWN";
+    const eventType = recordType.length > 0 ? recordType : "UNKNOWN";
 
     const rawModelField =
       typeof record.model === "string" ? record.model : null;
@@ -475,7 +730,27 @@ export function parseTranscriptJsonl(
     }
   }
 
-  return { events, malformedLines, totalLines };
+  // Resolve highest-frequency inferred workspace
+  let inferredWorkspace = NO_WORKSPACE_LABEL;
+  let bestWorkspaceHits = 0;
+  for (const [ws, count] of workspaceCounts.entries()) {
+    if (count > bestWorkspaceHits) {
+      bestWorkspaceHits = count;
+      inferredWorkspace = ws;
+    }
+  }
+
+  const inferredTitle =
+    firstUserTitle || firstFocusTitle || conversationId.slice(0, 8);
+
+  const inferredMeta: InferredTranscriptMeta = {
+    role: hasUserInput ? "main" : "subagent",
+    workspace: inferredWorkspace,
+    title: inferredTitle,
+    hasUserInput,
+  };
+
+  return { events, malformedLines, totalLines, inferredMeta };
 }
 
 function buildConversationMap(

@@ -990,7 +990,7 @@ function renderTopbar(report: UsageReportPayload | null): string {
     const parts: string[] = [];
     if (diag) {
       parts.push(`${formatFullNumber(diag.transcriptsParsed)} 个会话`);
-      parts.push(diag.dbLoaded ? "DB 元数据已关联" : "仅 JSONL 日志");
+      parts.push(diag.dbLoaded ? "DB 元数据已关联" : "日志推断元数据");
       if (diag.scanDurationMs > 0 && !state.dataset?.isDemo) {
         parts.push(`扫描 ${diag.scanDurationMs}ms`);
       }
@@ -1115,7 +1115,7 @@ function renderOnboarding(): string {
           </div>
           <h2 class="dropzone-title">直接拖入或本地读取 Antigravity 日志目录，即刻分析 Token 与费用</h2>
           <p class="dropzone-desc">
-            纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐<strong>直接拖入 <code>brain</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>，或点击下方按钮本地只读读取 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>（仅解析 <code>transcript.jsonl</code>），也可先一键体验内置示例看板。
+            纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐<strong>直接拖入 <code>~/.gemini/antigravity</code>（自动在浏览器本地解析 <code>conversation_summaries.db</code> 精确还原标题与工作区）或 <code>brain</code> 文件夹（自动从日志推断工作区与主/子代理，无浏览器确认弹窗，松手即算）</strong>，或点击下方按钮本地只读读取 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>，也可先一键体验内置示例看板。
           </p>
           <div class="dropzone-actions">
             <button type="button" class="btn btn-primary" data-action="pick-folder">本地读取 brain/ 目录</button>
@@ -1131,7 +1131,7 @@ function renderOnboarding(): string {
           </div>
           <div class="local-only-callout" role="note">
             <span class="local-only-callout-icon" aria-hidden="true">${LOCAL_LOCK_SVG}</span>
-            <span>说明：点击选择目录时，浏览器系统弹窗里若出现「上传」按钮属于 Chrome/Safari 固定文案（网页无法修改）；本工具全程仅在你的浏览器内存只读解析 <code>transcript.jsonl</code>，零网络发送，可先断网再测试，或直接拖入文件夹跳过该弹窗。</span>
+            <span>说明：点击选择目录时，浏览器系统弹窗里若出现「上传」按钮属于 Chrome/Safari 固定文案（网页无法修改）；本工具全程仅在你的浏览器内存只读解析 <code>transcript.jsonl</code> 与可选的 <code>conversation_summaries.db</code>，零网络发送，可先断网再测试，或直接拖入文件夹跳过该弹窗。</span>
           </div>
           <div class="quick-path-steps">
             <div class="quick-path-step">
@@ -1627,9 +1627,13 @@ function renderTopConversations(report: UsageReportPayload): string {
 
 function renderDashboard(report: UsageReportPayload): string {
   const diag = report.diagnostics;
-  const dbWarningHtml = diag?.dbWarning
-    ? `<div class="notice-banner"><span>⚠ ${escapeHtml(diag.dbWarning)}</span></div>`
-    : "";
+  const dbWarningHtml =
+    diag && !diag.dbLoaded
+      ? `<div class="notice-banner"><span>⚠ ${escapeHtml(
+          diag.dbWarning ||
+            "当前仅读取了 brain/ 下的 transcript.jsonl，工作区与主/子代理已从日志自动推断；如需 100% 精确数据库标题与工作区，可选择/拖入上层 ~/.gemini/antigravity 目录（自动本地解析 conversation_summaries.db）。",
+        )}</span></div>`
+      : "";
 
   const hmMetricOptions: Array<{ id: HeatmapMetric; label: string }> = [
     { id: "totalTokens", label: "总 Tokens" },
@@ -1872,7 +1876,7 @@ function ensureStandaloneOverlayAndInputs(): {
     overlay.innerHTML = `
       <div class="drop-overlay-box">
         <h3>松开鼠标以载入本地 Antigravity 日志</h3>
-        <p>推荐拖入 <code>~/.gemini/antigravity/brain</code> 目录或单个 <code>transcript.jsonl</code></p>
+        <p>推荐拖入 <code>~/.gemini/antigravity</code>（自动解析 DB 元数据）、<code>brain</code> 目录或单个 <code>transcript.jsonl</code></p>
       </div>
     `;
     document.body.appendChild(overlay);

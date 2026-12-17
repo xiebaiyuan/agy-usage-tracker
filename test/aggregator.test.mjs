@@ -7,6 +7,7 @@ import {
   deriveConversationRole,
   extractWorkspaceName,
   getDayDetails,
+  inferWorkspaceFromPath,
   parseTranscriptJsonl,
 } from "../src/core/aggregator.ts";
 import { createDefaultPricingConfig } from "../src/core/pricing.ts";
@@ -120,6 +121,117 @@ describe("aggregator: JSONL parsing", () => {
       tzOffsetMinutes: 480,
     });
     assert.equal(cstParsed.events[0].dateKey, "2026-12-17");
+  });
+
+  it("infers workspace names across macOS, Linux, Windows paths while skipping system/config dirs", () => {
+    assert.equal(
+      inferWorkspaceFromPath("/Users/alice/workspace/github/agy-usage-tracker/src/core/aggregator.ts"),
+      "agy-usage-tracker",
+    );
+    assert.equal(
+      inferWorkspaceFromPath("/home/bob/projects/gitlab/vision-kit/README.md"),
+      "vision-kit",
+    );
+    assert.equal(
+      inferWorkspaceFromPath("C:\\Users\\carol\\repos\\my-service\\cmd\\main.go"),
+      "my-service",
+    );
+    assert.equal(
+      inferWorkspaceFromPath("D:\\code\\desktop-app\\package.json"),
+      "desktop-app",
+    );
+    assert.equal(
+      inferWorkspaceFromPath("/Users/alice/.gemini/antigravity/brain/abc/task.md"),
+      null,
+    );
+    assert.equal(inferWorkspaceFromPath("/Users/alice/Downloads/report.pdf"), null);
+    assert.equal(inferWorkspaceFromPath("/tmp/scratch-build/out.txt"), null);
+    assert.equal(inferWorkspaceFromPath("/var/folders/xx/temp"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/node_modules/esbuild/lib.js"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/workspace"), null);
+  });
+
+  it("infers main/subagent role, highest-frequency workspace, and concise title from transcript.jsonl", () => {
+    const longPrompt =
+      "<USER_REQUEST>\n\n  请帮我彻底重构前端图表渲染引擎并支持暗黑模式与高清截图导出以及零依赖 SQLite 解析器  \n第二行不应进入标题\n</USER_REQUEST>";
+    const mainJsonl = [
+      JSON.stringify({
+        type: "USER_INPUT",
+        content: longPrompt,
+        created_at: "2026-12-16T09:00:00Z",
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        model: "gemini-4-neon-high",
+        input_tokens: 1000,
+        cache_read_tokens: 5000,
+        output_tokens: 200,
+        created_at: "2026-12-16T09:01:00Z",
+        tool_calls: [
+          { name: "read_file", args: { Path: "/Users/dev/.gemini/antigravity/brain/x/a.md" } },
+          { name: "read_file", args: { Path: "/Users/dev/workspace/other-repo/README.md" } },
+          { name: "read_file", args: { Path: "/Users/dev/workspace/github/target-repo/src/a.ts" } },
+          { name: "edit_file", args: { TargetFile: "/Users/dev/workspace/github/target-repo/src/b.ts" } },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "cd /Users/dev/workspace/github/target-repo && npm test",
+            },
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const parsedMain = parseTranscriptJsonl(mainJsonl, "abcdef12-3456", {
+      tzOffsetMinutes: 0,
+    });
+    assert.equal(parsedMain.inferredMeta.role, "main");
+    assert.equal(parsedMain.inferredMeta.hasUserInput, true);
+    assert.equal(parsedMain.inferredMeta.workspace, "target-repo");
+    assert.ok(parsedMain.inferredMeta.title.startsWith("请帮我彻底重构前端图表渲染引擎"));
+    assert.ok(!parsedMain.inferredMeta.title.includes("<USER_REQUEST>"));
+    assert.ok(!parsedMain.inferredMeta.title.includes("第二行"));
+    assert.ok(parsedMain.inferredMeta.title.length <= 48);
+
+    // Subagent without USER_INPUT uses update_focus for title
+    const subJsonl = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      model: "gemini-4-hydrogen-medium",
+      input_tokens: 800,
+      cache_read_tokens: 2000,
+      output_tokens: 150,
+      created_at: "2026-12-16T09:05:00Z",
+      tool_calls: [
+        { name: "update_focus", args: { focus: "Analyzing SQLite overflow chains" } },
+        { name: "read_file", args: { Path: "/tmp/temporary-only/foo.txt" } },
+      ],
+    });
+    const parsedSub = parseTranscriptJsonl(subJsonl, "12345678-9999", {
+      tzOffsetMinutes: 0,
+    });
+    assert.equal(parsedSub.inferredMeta.role, "subagent");
+    assert.equal(parsedSub.inferredMeta.hasUserInput, false);
+    assert.equal(parsedSub.inferredMeta.workspace, NO_WORKSPACE_LABEL);
+    assert.equal(parsedSub.inferredMeta.title, "Analyzing SQLite overflow chains");
+
+    // Subagent with neither USER_INPUT nor update_focus falls back to short conversationId
+    const bareSubJsonl = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      model: "gemini-3.8-flash",
+      input_tokens: 500,
+      cache_read_tokens: 0,
+      output_tokens: 50,
+      created_at: "2026-12-16T09:10:00Z",
+    });
+    const parsedBare = parseTranscriptJsonl(bareSubJsonl, "deadbeef-0000-1111", {
+      tzOffsetMinutes: 0,
+    });
+    assert.equal(parsedBare.inferredMeta.role, "subagent");
+    assert.equal(parsedBare.inferredMeta.title, "deadbeef");
+    assert.equal(parsedBare.inferredMeta.workspace, NO_WORKSPACE_LABEL);
   });
 });
 

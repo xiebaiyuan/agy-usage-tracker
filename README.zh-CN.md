@@ -16,7 +16,7 @@
 直接在浏览器打开：**[https://xiebaiyuan.github.io/agy-usage-tracker/](https://xiebaiyuan.github.io/agy-usage-tracker/)**
 
 - 点击 **「体验示例看板」**，即刻浏览月度热力图、趋势图、单日下钻、价格表与 2x PNG 长图导出；
-- 或直接拖入 `~/.gemini/antigravity/brain/` 文件夹（无浏览器确认弹窗，松手即算），或点击 **「本地读取 `brain/` 目录」**，**全部解析与计费均在浏览器本地内存中完成**，零后端服务器、绝不上传任何数据、可断网使用。
+- 或直接拖入 `~/.gemini/antigravity/` 文件夹（内置零依赖纯前端 SQLite 3 + WAL 只读解析器，自动本地还原 100% 精确的会话标题、工作区与主/子代理归属）或 `brain/` 文件夹（自动从 `transcript.jsonl` 推断工作区、主/子代理与标题；无浏览器确认弹窗，松手即算），或点击 **「本地读取 `brain/` 目录」**，**全部解析与计费均在浏览器本地内存中完成**，零后端服务器、绝不上传任何数据、可断网使用。
 
 ---
 
@@ -81,7 +81,7 @@ ln -s "$(pwd)" ~/.gemini/config/plugins/agy-usage-tracker
 
 - 直接访问 **[https://xiebaiyuan.github.io/agy-usage-tracker/](https://xiebaiyuan.github.io/agy-usage-tracker/)**，或双击打开本地 `dist/standalone.html`：
 - **macOS 一键复制路径直达**：点击 **「复制 `~/.gemini/antigravity/brain`」** → 点击 **「本地读取 `brain/` 目录」** → 在系统弹窗按 `Cmd + Shift + G` 粘贴回车，选中 `brain` 文件夹确认本地读取即可（采用标准 `webkitdirectory`，不会触发 Chrome 对 `.gemini` 隐藏目录的 `showDirectoryPicker` 拦截；注：系统弹窗里若显示「上传」属于 Chrome/Safari 固定文案，全程仅在浏览器内存只读解析、零网络发送，可先断网测试或直接拖入文件夹跳过弹窗）。
-- **直接拖拽（免弹窗，松手即算）**：在访达按 `Cmd + Shift + .` 显示 `.gemini` 后，直接拖入 `brain` 文件夹或单个 `transcript.jsonl` 即可切换数据，无浏览器确认弹窗。
+- **直接拖拽（免弹窗，松手即算）**：在访达按 `Cmd + Shift + .` 显示 `.gemini` 后，直接拖入 `~/.gemini/antigravity`（浏览器本地只读解析 `conversation_summaries.db` + `-wal`，精确还原标题、工作区与主/子代理）、`brain`（自动从 `transcript.jsonl` 推断工作区、角色与标题）或单个 `transcript.jsonl` 即可切换数据，无浏览器确认弹窗。
 - 自定义价格表与主题偏好保存在浏览器本地 `localStorage`。
 
 ---

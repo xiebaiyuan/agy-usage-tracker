@@ -4,12 +4,12 @@
  */
 
 import {
-  NO_WORKSPACE_LABEL,
   REPORT_SCHEMA_VERSION,
   getDefaultTzOffsetMinutes,
   parseTranscriptJsonl,
 } from "../core/aggregator.ts";
 import { createDefaultPricingConfig } from "../core/pricing.ts";
+import { readConversationSummariesFromSqlite } from "../core/sqlite-reader.ts";
 import type {
   ConversationMeta,
   ScanDiagnostics,
@@ -39,6 +39,12 @@ interface DiscoveredFile {
   relativePath: string;
 }
 
+interface DiscoveredBatch {
+  transcripts: DiscoveredFile[];
+  dbFiles: DiscoveredFile[];
+  walFiles: DiscoveredFile[];
+}
+
 export interface LocalImportResult {
   events: UsageEvent[];
   conversations: ConversationMeta[];
@@ -46,15 +52,67 @@ export interface LocalImportResult {
   sourceLabel: string;
 }
 
-function isTranscriptPath(relPath: string): boolean {
+const SKIP_SUBDIR_NAMES = new Set([
+  "node_modules",
+  ".git",
+  "browser_recordings",
+  "cache",
+  "worktrees",
+  "scratch",
+  "crashes",
+  "sidecar_data",
+  "plugin_bin",
+  "conversations",
+]);
+
+function getBaseNameLower(relPath: string): string {
   const norm = relPath.replace(/\\/g, "/").toLowerCase();
-  const base = norm.split("/").pop() ?? "";
+  return norm.split("/").pop() ?? "";
+}
+
+function getDirNameLower(relPath: string): string {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(0, idx) : "";
+}
+
+function getPathDepth(relPath: string): number {
+  return relPath.replace(/\\/g, "/").split("/").filter(Boolean).length;
+}
+
+function isTranscriptPath(relPath: string): boolean {
+  const base = getBaseNameLower(relPath);
   return base === "transcript.jsonl" || base === "transcript_full.jsonl";
 }
 
 function isSingleJsonlFile(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, "/").toLowerCase();
   return norm.endsWith(".jsonl");
+}
+
+function isConversationDbPath(relPath: string): boolean {
+  return getBaseNameLower(relPath) === "conversation_summaries.db";
+}
+
+function isConversationDbWalPath(relPath: string): boolean {
+  return getBaseNameLower(relPath) === "conversation_summaries.db-wal";
+}
+
+function selectBestDbPair(
+  dbFiles: DiscoveredFile[],
+  walFiles: DiscoveredFile[],
+): { dbFile: DiscoveredFile | null; walFile: DiscoveredFile | null } {
+  if (dbFiles.length === 0) {
+    return { dbFile: null, walFile: null };
+  }
+  const sortedDb = [...dbFiles].sort(
+    (a, b) => getPathDepth(a.relativePath) - getPathDepth(b.relativePath),
+  );
+  const dbFile = sortedDb[0];
+  const dbDir = getDirNameLower(dbFile.relativePath);
+  const matchingWal =
+    walFiles.find((w) => getDirNameLower(w.relativePath) === dbDir) ?? null;
+  return { dbFile, walFile: matchingWal };
 }
 
 /**
@@ -146,18 +204,32 @@ function readAllDirectoryEntries(
 async function walkEntry(
   entry: WebKitFileEntryLike,
   parentPath: string,
-  out: DiscoveredFile[],
+  out: DiscoveredBatch,
   onScanUpdate?: (msg: string) => void,
 ): Promise<void> {
   const currentPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
 
   if (entry.isFile) {
+    if (isConversationDbPath(currentPath)) {
+      const file = await readEntryAsFile(entry);
+      if (file) {
+        out.dbFiles.push({ file, relativePath: currentPath });
+      }
+      return;
+    }
+    if (isConversationDbWalPath(currentPath)) {
+      const file = await readEntryAsFile(entry);
+      if (file) {
+        out.walFiles.push({ file, relativePath: currentPath });
+      }
+      return;
+    }
     if (isTranscriptPath(currentPath) || (!parentPath && isSingleJsonlFile(currentPath))) {
       const file = await readEntryAsFile(entry);
       if (file) {
-        out.push({ file, relativePath: currentPath });
-        if (out.length % 10 === 0) {
-          onScanUpdate?.(`已发现 ${out.length} 个会话日志…`);
+        out.transcripts.push({ file, relativePath: currentPath });
+        if (out.transcripts.length % 10 === 0) {
+          onScanUpdate?.(`已发现 ${out.transcripts.length} 个会话日志…`);
         }
       }
     }
@@ -167,12 +239,7 @@ async function walkEntry(
   if (entry.isDirectory) {
     // Skip clearly unrelated heavy directories if user drops a broader folder
     const lowerName = entry.name.toLowerCase();
-    if (
-      lowerName === "node_modules" ||
-      lowerName === ".git" ||
-      lowerName === "browser_recordings" ||
-      lowerName === "cache"
-    ) {
+    if (parentPath && SKIP_SUBDIR_NAMES.has(lowerName)) {
       return;
     }
     const children = await readAllDirectoryEntries(entry);
@@ -183,20 +250,43 @@ async function walkEntry(
 }
 
 async function parseDiscoveredFiles(
-  discovered: DiscoveredFile[],
+  batch: DiscoveredBatch,
   rootLabel: string,
   onProgress?: (msg: string) => void,
 ): Promise<LocalImportResult> {
   const startedAt = performance.now();
   const tzOffsetMinutes = getDefaultTzOffsetMinutes();
 
-  // Deduplicate by conversationId, preferring compact transcript.jsonl over transcript_full.jsonl
+  // 1. Optional Layer 1: Pure-JS read-only SQLite + WAL metadata parsing
+  const { dbFile, walFile } = selectBestDbPair(batch.dbFiles, batch.walFiles);
+  let dbMetaMap = new Map<string, ConversationMeta>();
+  let dbLoaded = false;
+
+  if (dbFile) {
+    onProgress?.("正在本地解析 conversation_summaries.db…");
+    try {
+      const dbBytes = new Uint8Array(await dbFile.file.arrayBuffer());
+      const walBytes = walFile
+        ? new Uint8Array(await walFile.file.arrayBuffer())
+        : null;
+      dbMetaMap = readConversationSummariesFromSqlite(dbBytes, walBytes);
+      if (dbMetaMap.size > 0) {
+        dbLoaded = true;
+      }
+    } catch {
+      dbMetaMap = new Map();
+      dbLoaded = false;
+    }
+  }
+
+  // 2. Deduplicate transcripts by conversationId, preferring compact transcript.jsonl over transcript_full.jsonl
   const byConv = new Map<string, DiscoveredFile>();
-  for (let i = 0; i < discovered.length; i += 1) {
-    const item = discovered[i];
+  for (let i = 0; i < batch.transcripts.length; i += 1) {
+    const item = batch.transcripts[i];
     const convId = extractConversationIdFromPath(item.relativePath, i);
     const existing = byConv.get(convId);
-    const isCompact = item.relativePath.toLowerCase().endsWith("/transcript.jsonl") ||
+    const isCompact =
+      item.relativePath.toLowerCase().endsWith("/transcript.jsonl") ||
       item.relativePath.toLowerCase() === "transcript.jsonl";
     if (!existing || isCompact) {
       byConv.set(convId, item);
@@ -222,18 +312,30 @@ async function parseDiscoveredFiles(
     if (parsed.events.length > 0) {
       allEvents.push(...parsed.events);
       const lastEv = parsed.events[parsed.events.length - 1];
-      conversations.push({
-        conversationId,
-        title: `会话 ${conversationId.slice(0, 8)}`,
-        workspaceUris: [],
-        workspace: NO_WORKSPACE_LABEL,
-        parentConversationId: null,
-        nestingDepth: 0,
-        agentName: "",
-        role: "main",
-        stepCount: parsed.events.length,
-        lastModifiedTime: lastEv?.createdAt ?? null,
-      });
+      const dbMeta = dbMetaMap.get(conversationId);
+
+      if (dbMeta) {
+        conversations.push({
+          ...dbMeta,
+          stepCount: dbMeta.stepCount || parsed.events.length,
+          lastModifiedTime: dbMeta.lastModifiedTime ?? lastEv?.createdAt ?? null,
+        });
+      } else {
+        // Layer 2 fallback: locally inferred workspace, role, and title from transcript.jsonl
+        const inferred = parsed.inferredMeta;
+        conversations.push({
+          conversationId,
+          title: inferred.title,
+          workspaceUris: [],
+          workspace: inferred.workspace,
+          parentConversationId: null,
+          nestingDepth: inferred.role === "subagent" ? 1 : 0,
+          agentName: "",
+          role: inferred.role,
+          stepCount: parsed.events.length,
+          lastModifiedTime: lastEv?.createdAt ?? null,
+        });
+      }
     }
   }
 
@@ -245,9 +347,13 @@ async function parseDiscoveredFiles(
     totalBrainDirs: entries.length,
     transcriptsParsed: conversations.length,
     malformedLinesSkipped,
-    dbLoaded: false,
-    dbWarning:
-      "浏览器本地导入模式仅解析 transcript.jsonl（不含 conversation_summaries.db 标题/工作区元数据；运行 `npm run snapshot` 可生成含完整元数据的离线快照）",
+    dbLoaded,
+    ...(dbLoaded
+      ? {}
+      : {
+          dbWarning:
+            "当前仅读取了 brain/ 下的 transcript.jsonl，工作区与主/子代理已从日志自动推断；如需 100% 精确数据库标题与工作区，可选择/拖入上层 ~/.gemini/antigravity 目录（自动本地解析 conversation_summaries.db）。",
+        }),
   };
 
   return {
@@ -262,7 +368,11 @@ export async function parseDroppedDataTransfer(
   dataTransfer: DataTransfer,
   onProgress?: (msg: string) => void,
 ): Promise<LocalImportResult> {
-  const discovered: DiscoveredFile[] = [];
+  const batch: DiscoveredBatch = {
+    transcripts: [],
+    dbFiles: [],
+    walFiles: [],
+  };
   let rootLabel = "本地拖入目录";
 
   const items = dataTransfer.items;
@@ -283,31 +393,39 @@ export async function parseDroppedDataTransfer(
         entries.length === 1 ? entries[0].name : `${entries[0].name} 等 ${entries.length} 项`;
       onProgress?.(`正在扫描 ${rootLabel}…`);
       for (const entry of entries) {
-        await walkEntry(entry, "", discovered, onProgress);
+        await walkEntry(entry, "", batch, onProgress);
       }
     }
   }
 
   // Fallback to dataTransfer.files when webkitGetAsEntry is unavailable
-  if (discovered.length === 0 && dataTransfer.files && dataTransfer.files.length > 0) {
+  if (
+    batch.transcripts.length === 0 &&
+    dataTransfer.files &&
+    dataTransfer.files.length > 0
+  ) {
     return parseFileList(dataTransfer.files, onProgress);
   }
 
-  if (discovered.length === 0) {
+  if (batch.transcripts.length === 0) {
     throw new Error(
-      "未找到 transcript.jsonl 文件。请拖入 ~/.gemini/antigravity/brain 目录或单个 transcript.jsonl 文件。",
+      "未找到 transcript.jsonl 文件。请拖入 ~/.gemini/antigravity、~/.gemini/antigravity/brain 目录或单个 transcript.jsonl 文件。",
     );
   }
 
-  return parseDiscoveredFiles(discovered, rootLabel, onProgress);
+  return parseDiscoveredFiles(batch, rootLabel, onProgress);
 }
 
 export async function parseFileList(
-  fileList: FileList,
+  fileList: FileList | File[],
   onProgress?: (msg: string) => void,
 ): Promise<LocalImportResult> {
   const files = Array.from(fileList);
-  const discovered: DiscoveredFile[] = [];
+  const batch: DiscoveredBatch = {
+    transcripts: [],
+    dbFiles: [],
+    walFiles: [],
+  };
   let rootLabel = "本地选择目录";
 
   if (files.length > 0) {
@@ -319,28 +437,32 @@ export async function parseFileList(
 
   for (const file of files) {
     const rel = file.webkitRelativePath || file.name;
-    if (isTranscriptPath(rel)) {
-      discovered.push({ file, relativePath: rel });
+    if (isConversationDbPath(rel)) {
+      batch.dbFiles.push({ file, relativePath: rel });
+    } else if (isConversationDbWalPath(rel)) {
+      batch.walFiles.push({ file, relativePath: rel });
+    } else if (isTranscriptPath(rel)) {
+      batch.transcripts.push({ file, relativePath: rel });
     }
   }
 
   // If user selected standalone .jsonl file(s) directly
-  if (discovered.length === 0) {
+  if (batch.transcripts.length === 0) {
     for (const file of files) {
       const rel = file.webkitRelativePath || file.name;
       if (isSingleJsonlFile(rel)) {
-        discovered.push({ file, relativePath: rel });
+        batch.transcripts.push({ file, relativePath: rel });
       }
     }
   }
 
-  if (discovered.length === 0) {
+  if (batch.transcripts.length === 0) {
     throw new Error(
-      "所选目录中未包含 transcript.jsonl。请选择 ~/.gemini/antigravity/brain 目录。",
+      "所选目录中未包含 transcript.jsonl。请选择 ~/.gemini/antigravity 或 ~/.gemini/antigravity/brain 目录。",
     );
   }
 
-  return parseDiscoveredFiles(discovered, rootLabel, onProgress);
+  return parseDiscoveredFiles(batch, rootLabel, onProgress);
 }
 
 /**

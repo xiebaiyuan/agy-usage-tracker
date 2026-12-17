@@ -179,6 +179,13 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
         decodedHtml.includes("返回首页"),
       "standalone.html should provide topbar switch-folder and return-to-onboarding actions",
     );
+    assert.ok(
+      html.includes("conversation_summaries.db-wal") &&
+        html.includes("conversation_summaries") &&
+        decodedHtml.includes("日志推断元数据") &&
+        !decodedHtml.includes("仅 JSONL 日志"),
+      "standalone.html should bundle pure-JS SQLite reader and inferred-metadata status copy",
+    );
     assertTrustAndComplianceStatements(html, "dist/standalone.html");
   });
 
