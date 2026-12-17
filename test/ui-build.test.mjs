@@ -148,8 +148,9 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
       "standalone.html must not invoke showDirectoryPicker (blocked by Chrome on hidden ~/.gemini dirs)",
     );
     assert.ok(
-      html.includes("~/.gemini/antigravity/brain"),
-      "standalone.html should default one-click copy path to ~/.gemini/antigravity/brain",
+      html.includes('"~/.gemini/antigravity"') &&
+        !html.includes('"~/.gemini/antigravity/brain"'),
+      "standalone.html should default one-click copy path to ~/.gemini/antigravity",
     );
     assert.ok(
       html.includes("save-screenshot") && html.includes("agy-usage-"),
@@ -168,7 +169,7 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
     );
     assert.ok(
       decodedHtml.includes("local-only-callout") &&
-        decodedHtml.includes("本地读取 brain/ 目录") &&
+        decodedHtml.includes("本地读取 antigravity 目录") &&
         decodedHtml.includes("本地读取单个 JSONL") &&
         decodedHtml.includes("Chrome/Safari 固定文案"),
       "standalone.html should clarify local read-only controls and Chrome/Safari fixed picker wording",

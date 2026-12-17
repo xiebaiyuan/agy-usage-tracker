@@ -72,7 +72,7 @@ const IS_MCP_APP = __AGY_BUILD_MODE__ === "mcp-app";
 
 const STORAGE_KEY_PRICING = "agy-usage-tracker:pricing:v1";
 const STORAGE_KEY_THEME = "agy-usage-tracker:theme:v1";
-const ANTIGRAVITY_DEFAULT_PATH = "~/.gemini/antigravity/brain";
+const ANTIGRAVITY_DEFAULT_PATH = "~/.gemini/antigravity";
 const REPO_URL = "https://github.com/xiebaiyuan/agy-usage-tracker";
 const HOMEPAGE_URL = "https://xiebaiyuan.github.io/agy-usage-tracker/";
 const SECURITY_URL =
@@ -1029,7 +1029,7 @@ function renderTopbar(report: UsageReportPayload | null): string {
   const standaloneNavBtns =
     !IS_MCP_APP && report
       ? `
-      <button type="button" class="btn btn-compact" data-action="pick-folder" title="支持直接拖入或本地选择 brain/ 目录切换数据">切换目录</button>
+      <button type="button" class="btn btn-compact" data-action="pick-folder" title="支持直接拖入或本地选择 ~/.gemini/antigravity 或 brain/ 目录切换数据">切换目录</button>
       ${
         !isSnapshotMode
           ? '<button type="button" class="btn btn-compact btn-ghost" data-action="back-onboarding" title="返回首页引导页，重新选择本地目录或查看说明">返回首页</button>'
@@ -1118,7 +1118,7 @@ function renderOnboarding(): string {
             纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐<strong>直接拖入 <code>~/.gemini/antigravity</code>（自动在浏览器本地解析 <code>conversation_summaries.db</code> 精确还原标题与工作区）或 <code>brain</code> 文件夹（自动从日志推断工作区与主/子代理，无浏览器确认弹窗，松手即算）</strong>，或点击下方按钮本地只读读取 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>，也可先一键体验内置示例看板。
           </p>
           <div class="dropzone-actions">
-            <button type="button" class="btn btn-primary" data-action="pick-folder">本地读取 brain/ 目录</button>
+            <button type="button" class="btn btn-primary" data-action="pick-folder">本地读取 antigravity 目录</button>
             <button type="button" class="btn btn-secondary" data-action="load-demo">体验示例看板</button>
             <button type="button" class="btn btn-copy-path ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="full">${escapeHtml(copyBtnText)}</button>
             <button type="button" class="btn" data-action="pick-file">本地读取单个 JSONL</button>
@@ -1141,11 +1141,11 @@ function renderOnboarding(): string {
             <span class="step-arrow" aria-hidden="true">→</span>
             <div class="quick-path-step">
               <span class="step-num">2</span>
-              <span>点 <strong>本地读取 brain/ 目录</strong>，弹窗按 <span class="kbd">⌘ + ⇧ + G</span> 粘贴回车，选中 <code>brain</code> 确认本地读取即可</span>
+              <span>点 <strong>本地读取 antigravity 目录</strong>，弹窗按 <span class="kbd">⌘ + ⇧ + G</span> 粘贴回车，选中 <code>antigravity</code> 确认本地读取即可</span>
             </div>
           </div>
           <div class="dropzone-tip">
-            推荐免弹窗方式：在访达按 <span class="kbd">Cmd + Shift + .</span> 显示 <code>.gemini</code> 后，<strong>直接拖入 <code>brain</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>。若想零选择自动加载并补全会话标题/工作区，可直接双击仓库根目录的 <code>Open-Usage-Tracker.command</code> 或运行 <code>npm run open</code>。
+            推荐免弹窗方式：在访达按 <span class="kbd">Cmd + Shift + .</span> 显示 <code>.gemini</code> 后，<strong>直接拖入 <code>antigravity</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>，自动本地解析 <code>conversation_summaries.db</code> 还原全部工作区与标题；同时兼容仅拖入/选择 <code>brain/</code> 自动推断工作区。也可双击仓库根目录的 <code>Open-Usage-Tracker.command</code> 或运行 <code>npm run open</code> 一键加载。
           </div>
         </div>
       </section>
