@@ -1,0 +1,15 @@
+{
+  "name": "agy-usage-tracker",
+  "displayName": "Usage Tracker",
+  "description": "Local-only, read-only token usage, cache hit rate, and API cost analytics dashboard for Antigravity conversations.",
+  "version": "0.1.0",
+  "author": "xiebaiyuan",
+  "homepage": "https://xiebaiyuan.github.io/agy-usage-tracker/",
+  "repository": "https://github.com/xiebaiyuan/agy-usage-tracker",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Antigravity Usage Tracker dashboard",
+    "Show my token usage and estimated API costs this month",
+    "Check my cache hit rate and top workspaces in Usage Tracker"
+  ]
+}

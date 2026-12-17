@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="28" y1="92" x2="100" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#A3E635"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer badge with ~10% margin (13px..115px) -->
+  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#bg)" stroke="#475569" stroke-width="2.5"/>
+  <!-- Heatmap activity grid (top-left) -->
+  <rect x="27" y="29" width="11" height="11" rx="3" fill="#334155"/>
+  <rect x="42" y="29" width="11" height="11" rx="3" fill="#0EA5E9" fill-opacity="0.55"/>
+  <rect x="57" y="29" width="11" height="11" rx="3" fill="#34D399"/>
+  <rect x="72" y="29" width="11" height="11" rx="3" fill="#334155"/>
+  <rect x="87" y="29" width="14" height="11" rx="3" fill="#A3E635"/>
+
+  <rect x="27" y="44" width="11" height="11" rx="3" fill="#0EA5E9" fill-opacity="0.45"/>
+  <rect x="42" y="44" width="11" height="11" rx="3" fill="#34D399"/>
+  <rect x="57" y="44" width="11" height="11" rx="3" fill="#A3E635"/>
+  <rect x="72" y="44" width="11" height="11" rx="3" fill="#38BDF8"/>
+  <rect x="87" y="44" width="14" height="11" rx="3" fill="#1E3A5F"/>
+
+  <!-- Token/Cost bar chart (bottom) -->
+  <rect x="27" y="82" width="12" height="19" rx="3.5" fill="#38BDF8" fill-opacity="0.75"/>
+  <rect x="44" y="72" width="12" height="29" rx="3.5" fill="#38BDF8"/>
+  <rect x="61" y="77" width="12" height="24" rx="3.5" fill="#34D399" fill-opacity="0.9"/>
+  <rect x="78" y="64" width="12" height="37" rx="3.5" fill="#34D399"/>
+  <rect x="95" y="58" width="6" height="43" rx="3" fill="#A3E635"/>
+
+  <!-- Trend sparkline overlay -->
+  <path d="M33 77 L50 67 L67 71 L84 59 L98 52" stroke="url(#accent)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="98" cy="52" r="4.5" fill="#A3E635" stroke="#0F172A" stroke-width="2"/>
+</svg>

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+coverage/
+package-lock.json
+.DS_Store
+*.log
+usage-snapshot*.html

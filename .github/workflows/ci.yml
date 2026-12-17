@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Typecheck, Build, Test & Privacy Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-package-lock
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build artifacts
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Privacy & internal artifact guard
+        run: |
+          set -euo pipefail
+          if git ls-files --error-unmatch package-lock.json >/dev/null 2>&1; then
+            echo "ERROR: package-lock.json must not be committed (prevents private registry mirror leaks)." >&2
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const root = process.cwd();
+            const ignoreDirs = new Set([".git", "node_modules", "dist", "_site", "coverage"]);
+            const rules = [
+              { name: "private corporate/internal domain", re: /\b[a-z0-9.-]+(?:-int\.com|\.internal|\.corp\.[a-z]+)\b/i },
+              { name: "hardcoded personal home path", re: /\/Users\/(?!alice\b|dev\b|test\b|example\b|runner\b)[a-zA-Z0-9._-]+\// },
+              { name: "OAuth credential prefix", re: /\bGOCSP[X]-[A-Za-z0-9_-]+/ },
+            ];
+            const hits = [];
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (ignoreDirs.has(entry.name)) continue;
+                const full = path.join(dir, entry.name);
+                const rel = path.relative(root, full);
+                if (entry.isDirectory()) {
+                  walk(full);
+                } else if (entry.isFile()) {
+                  if (rel === ".github/workflows/ci.yml") continue;
+                  const buf = fs.readFileSync(full);
+                  if (buf.includes(0)) continue; // skip binary files
+                  const text = buf.toString("utf8");
+                  const lines = text.split(/\r?\n/);
+                  lines.forEach((line, idx) => {
+                    for (const rule of rules) {
+                      if (rule.re.test(line)) {
+                        hits.push(`${rel}:${idx + 1} [${rule.name}]`);
+                      }
+                    }
+                  });
+                }
+              }
+            }
+            walk(root);
+            if (hits.length > 0) {
+              console.error("Privacy guard failed:\n" + hits.join("\n"));
+              process.exit(1);
+            }
+            console.log("Privacy guard passed: 0 violations.");
+          '

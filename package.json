@@ -1,0 +1,64 @@
+{
+  "name": "agy-usage-tracker",
+  "version": "0.1.0",
+  "description": "Local-only, read-only token usage and API cost analytics dashboard (MCP App + standalone HTML) for Google Antigravity.",
+  "author": "xiebaiyuan",
+  "license": "MIT",
+  "homepage": "https://xiebaiyuan.github.io/agy-usage-tracker/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xiebaiyuan/agy-usage-tracker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xiebaiyuan/agy-usage-tracker/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "agy-usage-tracker": "./dist/server.mjs",
+    "agy-usage-snapshot": "./scripts/snapshot.mjs"
+  },
+  "files": [
+    "plugin.json",
+    "mcp_config.json",
+    "assets/logo.svg",
+    "bin/",
+    "dist/",
+    "skills/",
+    "scripts/snapshot.mjs"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "snapshot": "node scripts/snapshot.mjs",
+    "open": "node scripts/open.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "antigravity-plugin",
+    "agy-plugin",
+    "mcp",
+    "mcp-app",
+    "sep-1865",
+    "usage-tracker",
+    "token-analytics",
+    "local-first",
+    "offline",
+    "privacy"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}

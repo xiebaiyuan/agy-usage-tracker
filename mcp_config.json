@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "usage": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/agy-usage-tracker-server",
+        "--plugin-data",
+        "${PLUGIN_DATA}"
+      ],
+      "tools": {
+        "open_usage_dashboard": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
