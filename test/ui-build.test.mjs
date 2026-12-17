@@ -159,6 +159,26 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
       !html.includes("foreignObject"),
       "standalone.html must not use SVG foreignObject (tainted canvas risk)",
     );
+    const decodedHtml = html.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    );
+    assert.ok(
+      !html.includes("17 8 12 3 7 8"),
+      "standalone.html must not render an upward upload arrow icon in onboarding",
+    );
+    assert.ok(
+      decodedHtml.includes("local-only-callout") &&
+        decodedHtml.includes("本地读取 brain/ 目录") &&
+        decodedHtml.includes("本地读取单个 JSONL") &&
+        decodedHtml.includes("Chrome/Safari 固定文案"),
+      "standalone.html should clarify local read-only controls and Chrome/Safari fixed picker wording",
+    );
+    assert.ok(
+      decodedHtml.includes("切换目录") &&
+        decodedHtml.includes("back-onboarding") &&
+        decodedHtml.includes("返回首页"),
+      "standalone.html should provide topbar switch-folder and return-to-onboarding actions",
+    );
     assertTrustAndComplianceStatements(html, "dist/standalone.html");
   });
 

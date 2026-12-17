@@ -16,7 +16,7 @@ A **100% local, zero-server, read-only** token usage, prompt cache hit rate, and
 Open **[https://xiebaiyuan.github.io/agy-usage-tracker/](https://xiebaiyuan.github.io/agy-usage-tracker/)** directly in your browser:
 
 - Click **Explore Demo Dashboard** (`体验示例看板`) to try all charts, drill-downs, pricing controls, and PNG exports immediately.
-- Or select / drag-and-drop your local `~/.gemini/antigravity/brain/` folder — **all parsing happens strictly in browser memory** with zero server uploads and full offline support.
+- Or drag-and-drop your local `~/.gemini/antigravity/brain/` folder (no browser confirmation dialog, parses immediately on drop) or click **Read Local `brain/` Folder** (`本地读取 brain/ 目录`) — **all parsing happens strictly in browser memory** with zero network requests and full offline support.
 
 ---
 
@@ -80,8 +80,8 @@ This scans your local `~/.gemini/antigravity` directory, builds a fresh self-con
 ### Option 3: Live Web App (GitHub Pages) or Local `dist/standalone.html`
 
 - Visit **[https://xiebaiyuan.github.io/agy-usage-tracker/](https://xiebaiyuan.github.io/agy-usage-tracker/)** or open local `dist/standalone.html` directly in any modern browser.
-- **Fast macOS hidden-folder shortcut**: Click **Copy `~/.gemini/antigravity/brain`** → click **Select Local `brain/` Folder** → press `Cmd + Shift + G` in the macOS file dialog, paste and hit Enter, then confirm `brain`. (Uses standard `webkitdirectory`, avoiding Chrome's `showDirectoryPicker` restriction on hidden `.gemini` folders.)
-- **Drag-and-Drop**: Press `Cmd + Shift + .` in Finder to reveal `.gemini`, then drag `brain/` or any `transcript.jsonl` directly into the window.
+- **Fast macOS hidden-folder shortcut**: Click **Copy `~/.gemini/antigravity/brain`** → click **Read Local `brain/` Folder** (`本地读取 brain/ 目录`) → press `Cmd + Shift + G` in the macOS file dialog, paste and hit Enter, then confirm local read on `brain`. (Uses standard `webkitdirectory`, avoiding Chrome's `showDirectoryPicker` restriction on hidden `.gemini` folders. Note: if the Chrome/Safari system dialog labels the confirmation button "Upload", that is a fixed browser string that web pages cannot change — zero data is ever transmitted, and you can test offline or drag-and-drop to skip the dialog.)
+- **Drag-and-Drop (No Browser Dialog)**: Press `Cmd + Shift + .` in Finder to reveal `.gemini`, then drag `brain/` or any `transcript.jsonl` directly into the window — no browser confirmation prompt, parses immediately on drop.
 - Custom pricing and theme preferences are stored locally in browser `localStorage`.
 
 ---

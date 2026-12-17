@@ -455,6 +455,10 @@ select {
   font-size: 11.5px;
 }
 
+.btn-compact {
+  padding: 0 10px;
+}
+
 .btn-copy-path.is-copied {
   border-color: var(--positive);
   background: var(--positive-soft);
@@ -1693,9 +1697,15 @@ select {
 
 .dropzone-desc {
   margin: 0;
-  max-width: 520px;
+  max-width: 560px;
   color: var(--text-sec);
   font-size: 12.5px;
+}
+
+.dropzone-desc strong,
+.dropzone-tip strong {
+  color: var(--text-main);
+  font-weight: 600;
 }
 
 .dropzone-actions {
@@ -1706,13 +1716,48 @@ select {
   margin-top: 4px;
 }
 
+.local-only-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  max-width: 590px;
+  padding: 10px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--text-sec);
+  font-size: 11.5px;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.local-only-callout-icon {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.local-only-callout code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-main);
+  color: var(--text-main);
+}
+
 .dropzone-tip {
   font-size: 11.5px;
   color: var(--text-muted);
   background: var(--bg-subtle);
   padding: 9px 14px;
   border-radius: var(--radius-sm);
-  max-width: 540px;
+  max-width: 590px;
 }
 
 .dropzone-tip code,

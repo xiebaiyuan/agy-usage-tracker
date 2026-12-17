@@ -859,6 +859,7 @@ function applyRangePreset(preset: RangePreset): void {
 // --- Rendering Helpers ---
 
 const BRAND_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 6-7"/><circle cx="20" cy="7" r="1.5" fill="currentColor"/></svg>`;
+const FOLDER_SVG = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`;
 const CAMERA_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`;
 const LOCAL_LOCK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const SHIELD_CHECK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`;
@@ -1022,13 +1023,18 @@ function renderTopbar(report: UsageReportPayload | null): string {
     <button type="button" class="btn" data-action="open-pricing">价格表设置</button>
   `;
 
-  // In auto-generated snapshot mode, keep the topbar ultra-clean (drag-and-drop still works globally)
+  // Standalone topbar navigation: always allow switching folder inside dashboard;
+  // in demo or local-import modes, also provide a compact return-to-onboarding button.
   const isSnapshotMode = !IS_MCP_APP && state.dataset?.isSnapshot === true;
-  const manualPickerBtns =
-    !IS_MCP_APP && !isSnapshotMode
+  const standaloneNavBtns =
+    !IS_MCP_APP && report
       ? `
-      <button type="button" class="btn" data-action="pick-folder">选择目录</button>
-      <button type="button" class="btn btn-copy-path ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="compact" title="复制 ${ANTIGRAVITY_DEFAULT_PATH}，选目录弹窗按 ⌘⇧G 粘贴直达">${state.pathCopied ? "已复制！按 ⌘⇧G 粘贴" : "复制路径"}</button>
+      <button type="button" class="btn btn-compact" data-action="pick-folder" title="支持直接拖入或本地选择 brain/ 目录切换数据">切换目录</button>
+      ${
+        !isSnapshotMode
+          ? '<button type="button" class="btn btn-compact btn-ghost" data-action="back-onboarding" title="返回首页引导页，重新选择本地目录或查看说明">返回首页</button>'
+          : ""
+      }
     `
       : "";
 
@@ -1038,7 +1044,7 @@ function renderTopbar(report: UsageReportPayload | null): string {
       <button type="button" class="btn" data-action="refresh" ${state.loading ? "disabled" : ""}>刷新</button>
     `
     : `
-      ${manualPickerBtns}
+      ${standaloneNavBtns}
       <button type="button" class="btn" data-action="toggle-theme" title="切换浅色 / 深色主题">${state.theme === "dark" ? "☀ 浅色" : "☾ 深色"}</button>
     `;
 
@@ -1105,27 +1111,27 @@ function renderOnboarding(): string {
             <span class="badge badge-outline">MIT 开源可审计</span>
           </div>
           <div class="dropzone-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="17 8 12 3 7 8"/>
-              <line x1="12" y1="3" x2="12" y2="15"/>
-            </svg>
+            ${FOLDER_SVG}
           </div>
-          <h2 class="dropzone-title">拖入或选择本地 Antigravity 日志目录，即刻分析 Token 与费用</h2>
+          <h2 class="dropzone-title">直接拖入或本地读取 Antigravity 日志目录，即刻分析 Token 与费用</h2>
           <p class="dropzone-desc">
-            纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐直接选择或拖入 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>（仅只读解析 <code>transcript.jsonl</code>），也可以先一键体验内置示例看板。
+            纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐<strong>直接拖入 <code>brain</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>，或点击下方按钮本地只读读取 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>（仅解析 <code>transcript.jsonl</code>），也可先一键体验内置示例看板。
           </p>
           <div class="dropzone-actions">
-            <button type="button" class="btn btn-primary" data-action="pick-folder">选择本地 brain/ 目录</button>
+            <button type="button" class="btn btn-primary" data-action="pick-folder">本地读取 brain/ 目录</button>
             <button type="button" class="btn btn-secondary" data-action="load-demo">体验示例看板</button>
             <button type="button" class="btn btn-copy-path ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="full">${escapeHtml(copyBtnText)}</button>
-            <button type="button" class="btn" data-action="pick-file">选择单个 JSONL</button>
+            <button type="button" class="btn" data-action="pick-file">本地读取单个 JSONL</button>
             ${renderExternalLink(
               REPO_URL,
               `${GITHUB_SVG}<span>查看 GitHub 源码</span>`,
               "btn btn-ghost",
               "前往 GitHub 仓库查看源码与安全说明",
             )}
+          </div>
+          <div class="local-only-callout" role="note">
+            <span class="local-only-callout-icon" aria-hidden="true">${LOCAL_LOCK_SVG}</span>
+            <span>说明：点击选择目录时，浏览器系统弹窗里若出现「上传」按钮属于 Chrome/Safari 固定文案（网页无法修改）；本工具全程仅在你的浏览器内存只读解析 <code>transcript.jsonl</code>，零网络发送，可先断网再测试，或直接拖入文件夹跳过该弹窗。</span>
           </div>
           <div class="quick-path-steps">
             <div class="quick-path-step">
@@ -1135,11 +1141,11 @@ function renderOnboarding(): string {
             <span class="step-arrow" aria-hidden="true">→</span>
             <div class="quick-path-step">
               <span class="step-num">2</span>
-              <span>点 <strong>选择本地 brain/ 目录</strong>，弹窗按 <span class="kbd">⌘ + ⇧ + G</span> 粘贴回车，选中 <code>brain</code> 确认即可</span>
+              <span>点 <strong>本地读取 brain/ 目录</strong>，弹窗按 <span class="kbd">⌘ + ⇧ + G</span> 粘贴回车，选中 <code>brain</code> 确认本地读取即可</span>
             </div>
           </div>
           <div class="dropzone-tip">
-            提示：也可在访达按 <span class="kbd">Cmd + Shift + .</span> 显示 <code>.gemini</code> 后直接将 <code>brain</code> 拖入窗口。若想零选择自动加载并补全会话标题/工作区，可直接双击仓库根目录的 <code>Open-Usage-Tracker.command</code> 或运行 <code>npm run open</code>。
+            推荐免弹窗方式：在访达按 <span class="kbd">Cmd + Shift + .</span> 显示 <code>.gemini</code> 后，<strong>直接拖入 <code>brain</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>。若想零选择自动加载并补全会话标题/工作区，可直接双击仓库根目录的 <code>Open-Usage-Tracker.command</code> 或运行 <code>npm run open</code>。
           </div>
         </div>
       </section>
@@ -2011,6 +2017,29 @@ function bindGlobalEvents(): void {
 
     if (action === "load-demo" && !IS_MCP_APP) {
       loadSnapshotBundle(createDemoSnapshotBundle(), true);
+      return;
+    }
+
+    if (action === "back-onboarding" && !IS_MCP_APP) {
+      if (trendResizeObserver) {
+        trendResizeObserver.disconnect();
+        trendResizeObserver = null;
+      }
+      state.dataset = null;
+      state.report = null;
+      state.loading = false;
+      state.error = null;
+      state.selectedDate = null;
+      state.dayDetails = null;
+      state.dayDetailsLoading = false;
+      state.dayDetailsError = null;
+      state.expandedModels.clear();
+      state.filters = {
+        workspace: "all",
+        role: "all",
+        model: "all",
+      };
+      renderApp();
       return;
     }
 
