@@ -681,9 +681,11 @@ function updateCopyButtonsUi(): void {
       if (state.pathCopied) {
         btn.classList.add("is-copied");
         btn.textContent =
-          variant === "compact"
-            ? "已复制！按 ⌘⇧G 粘贴"
-            : "✓ 已复制！弹窗按 ⌘⇧G 粘贴回车";
+          variant === "inline"
+            ? "✓ 已复制，弹窗按 ⌘⇧G 粘贴"
+            : variant === "compact"
+              ? "已复制！按 ⌘⇧G 粘贴"
+              : "✓ 已复制！弹窗按 ⌘⇧G 粘贴回车";
       } else {
         btn.classList.remove("is-copied");
         btn.textContent =
@@ -859,7 +861,7 @@ function applyRangePreset(preset: RangePreset): void {
 // --- Rendering Helpers ---
 
 const BRAND_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 6-7"/><circle cx="20" cy="7" r="1.5" fill="currentColor"/></svg>`;
-const FOLDER_SVG = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`;
+const FOLDER_SVG = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>`;
 const CAMERA_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`;
 const LOCAL_LOCK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const SHIELD_CHECK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`;
@@ -896,12 +898,9 @@ function renderExternalLink(
   return `<a class="${className}" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" data-external-url="${escapeHtml(url)}"${titleAttr}>${labelHtml}</a>`;
 }
 
-function renderTrustFooter(
-  variant: "dashboard" | "onboarding" = "dashboard",
-): string {
-  const isOnboarding = variant === "onboarding";
+function renderTrustFooter(): string {
   return `
-    <section class="trust-footer ${isOnboarding ? "trust-footer-prominent" : ""}" aria-label="隐私与合规透明声明">
+    <section class="trust-footer" aria-label="隐私与合规透明声明">
       <div class="trust-footer-head">
         <div class="trust-eyebrow">
           <span class="trust-status-dot" aria-hidden="true"></span>
@@ -974,6 +973,26 @@ function renderTrustFooter(
 }
 
 function renderTopbar(report: UsageReportPayload | null): string {
+  if (!IS_MCP_APP && !report) {
+    return `
+      <header class="topbar topbar-minimal">
+        <div class="topbar-left">
+          <div class="brand-mark">${BRAND_SVG}</div>
+          <h1 class="topbar-title">Antigravity Usage Tracker</h1>
+        </div>
+        <div class="topbar-actions">
+          ${renderExternalLink(
+            REPO_URL,
+            `${GITHUB_SVG}<span>GitHub</span>`,
+            "btn btn-ghost btn-compact",
+            "在 GitHub 查看完整开源代码",
+          )}
+          <button type="button" class="btn btn-ghost btn-compact" data-action="toggle-theme" title="切换浅色 / 深色主题">${state.theme === "dark" ? "☀ 浅色" : "☾ 深色"}</button>
+        </div>
+      </header>
+    `;
+  }
+
   const modeBadge = IS_MCP_APP
     ? '<span class="badge badge-accent">MCP App · 本地只读</span>'
     : state.dataset?.isDemo
@@ -1095,61 +1114,54 @@ function renderDataDirBar(): string {
 
 function renderOnboarding(): string {
   const copyBtnText = state.pathCopied
-    ? "✓ 已复制！弹窗按 ⌘⇧G 粘贴回车"
+    ? "✓ 已复制，弹窗按 ⌘⇧G 粘贴"
     : `复制 ${ANTIGRAVITY_DEFAULT_PATH}`;
 
   return `
-    <div class="app-shell">
+    <div class="app-shell app-shell-onboarding">
       ${renderTopbar(null)}
-      ${state.error ? `<div class="alert-error">${escapeHtml(state.error)}</div>` : ""}
-      <section class="onboarding-shell">
-        <div class="dropzone-card" id="agy-onboarding-dropzone">
-          <div class="onboarding-trust-pills">
-            <span class="badge badge-accent">100% 纯浏览器本地计算</span>
-            <span class="badge badge-sub">零服务器 · 可断网</span>
-            <span class="badge badge-muted">不碰 OAuth 与内部接口 · 符合 Google 合规边界</span>
-            <span class="badge badge-outline">MIT 开源可审计</span>
-          </div>
-          <div class="dropzone-icon">
-            ${FOLDER_SVG}
-          </div>
-          <h2 class="dropzone-title">直接拖入或本地读取 Antigravity 日志目录，即刻分析 Token 与费用</h2>
-          <p class="dropzone-desc">
-            纯客户端运行，零后端服务器、绝不上传任何日志、绝不读取 OAuth 凭据或调用内部接口。推荐<strong>直接拖入 <code>~/.gemini/antigravity</code>（自动在浏览器本地解析 <code>conversation_summaries.db</code> 精确还原标题与工作区）或 <code>brain</code> 文件夹（自动从日志推断工作区与主/子代理，无浏览器确认弹窗，松手即算）</strong>，或点击下方按钮本地只读读取 <code>${ANTIGRAVITY_DEFAULT_PATH}</code>，也可先一键体验内置示例看板。
-          </p>
-          <div class="dropzone-actions">
-            <button type="button" class="btn btn-primary" data-action="pick-folder">本地读取 antigravity 目录</button>
-            <button type="button" class="btn btn-secondary" data-action="load-demo">体验示例看板</button>
-            <button type="button" class="btn btn-copy-path ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="full">${escapeHtml(copyBtnText)}</button>
-            <button type="button" class="btn" data-action="pick-file">本地读取单个 JSONL</button>
-            ${renderExternalLink(
-              REPO_URL,
-              `${GITHUB_SVG}<span>查看 GitHub 源码</span>`,
-              "btn btn-ghost",
-              "前往 GitHub 仓库查看源码与安全说明",
-            )}
-          </div>
-          <div class="local-only-callout" role="note">
-            <span class="local-only-callout-icon" aria-hidden="true">${LOCAL_LOCK_SVG}</span>
-            <span>说明：点击选择目录时，浏览器系统弹窗里若出现「上传」按钮属于 Chrome/Safari 固定文案（网页无法修改）；本工具全程仅在你的浏览器内存只读解析 <code>transcript.jsonl</code> 与可选的 <code>conversation_summaries.db</code>，零网络发送，可先断网再测试，或直接拖入文件夹跳过该弹窗。</span>
-          </div>
-          <div class="quick-path-steps">
-            <div class="quick-path-step">
-              <span class="step-num">1</span>
-              <span>点 <strong>复制 <code>${ANTIGRAVITY_DEFAULT_PATH}</code></strong></span>
+      <main class="onboarding-stage">
+        ${state.error ? `<div class="alert-error onboarding-error">${escapeHtml(state.error)}</div>` : ""}
+        <section class="onboarding-shell" aria-label="选择本地 Antigravity 目录">
+          <div class="dropzone-card" id="agy-onboarding-dropzone">
+            <div class="dropzone-icon">
+              ${FOLDER_SVG}
             </div>
-            <span class="step-arrow" aria-hidden="true">→</span>
-            <div class="quick-path-step">
-              <span class="step-num">2</span>
-              <span>点 <strong>本地读取 antigravity 目录</strong>，弹窗按 <span class="kbd">⌘ + ⇧ + G</span> 粘贴回车，选中 <code>antigravity</code> 确认本地读取即可</span>
+            <h2 class="dropzone-title">本地分析 Antigravity 用量与费用</h2>
+            <p class="dropzone-desc">
+              拖入 <code>${ANTIGRAVITY_DEFAULT_PATH}</code> 文件夹，或直接选择目录
+            </p>
+            <div class="dropzone-actions">
+              <button type="button" class="btn btn-primary btn-onboarding" data-action="pick-folder">选择 antigravity 目录</button>
+              <button type="button" class="btn btn-secondary btn-onboarding" data-action="load-demo">查看示例</button>
             </div>
+            <div class="dropzone-aux-links">
+              <button type="button" class="aux-text-btn ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="inline">${escapeHtml(copyBtnText)}</button>
+              <span class="aux-dot" aria-hidden="true">·</span>
+              <button type="button" class="aux-text-btn" data-action="pick-file">读取单个 JSONL</button>
+            </div>
+            <p class="dropzone-footnote">
+              系统弹窗若显示「上传」为浏览器固定文案，全程零网络发送，可断网验证。
+            </p>
           </div>
-          <div class="dropzone-tip">
-            推荐免弹窗方式：在访达按 <span class="kbd">Cmd + Shift + .</span> 显示 <code>.gemini</code> 后，<strong>直接拖入 <code>antigravity</code> 文件夹（无浏览器确认弹窗，松手即算）</strong>，自动本地解析 <code>conversation_summaries.db</code> 还原全部工作区与标题；同时兼容仅拖入/选择 <code>brain/</code> 自动推断工作区。也可双击仓库根目录的 <code>Open-Usage-Tracker.command</code> 或运行 <code>npm run open</code> 一键加载。
+        </section>
+
+        <footer class="onboarding-trust-strip" aria-label="隐私与合规说明">
+          <div class="onboarding-trust-items">
+            <span class="onboarding-trust-item">${LOCAL_LOCK_SVG}<span>纯本地运行 · 无后台服务器</span></span>
+            <span class="onboarding-trust-sep" aria-hidden="true">·</span>
+            <span class="onboarding-trust-item">${SHIELD_CHECK_SVG}<span>不碰 OAuth 与内部接口 · 符合 Google 条款</span></span>
+            <span class="onboarding-trust-sep" aria-hidden="true">·</span>
+            <span class="onboarding-trust-item">
+              ${CODE_AUDIT_SVG}
+              <span>开源可审计</span>
+              ${renderExternalLink(REPO_URL, "github.com/xiebaiyuan/agy-usage-tracker", "onboarding-trust-link mono", "在 GitHub 查看完整开源代码")}
+              ${renderExternalLink(SECURITY_URL, "SECURITY.md", "onboarding-trust-link mono", "查看隐私架构与合规边界审计说明")}
+            </span>
           </div>
-        </div>
-      </section>
-      ${renderTrustFooter("onboarding")}
+          <div class="onboarding-trust-note">独立开源只读工具，与 Google 无隶属关系</div>
+        </footer>
+      </main>
     </div>
   `;
 }
@@ -1714,7 +1726,7 @@ function renderDashboard(report: UsageReportPayload): string {
         <span>本地只读统计 · 费用基于当前价格表估算（USD → CNY = ${report.pricing.cnyRate}）</span>
         <span>${IS_MCP_APP ? "SEP-1865 MCP App" : "Standalone Single-File HTML · 支持随时拖入新目录切换数据"}</span>
       </footer>
-      ${renderTrustFooter("dashboard")}
+      ${renderTrustFooter()}
     </div>
   `;
 }
@@ -1813,7 +1825,7 @@ function renderApp(): void {
           <p>暂无可展示的统计报表。</p>
           <button type="button" class="btn btn-primary" data-action="refresh">重新加载</button>
         </div>
-        ${renderTrustFooter("dashboard")}
+        ${renderTrustFooter()}
       </div>
     `;
     return;

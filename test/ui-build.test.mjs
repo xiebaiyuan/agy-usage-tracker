@@ -160,19 +160,36 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
       !html.includes("foreignObject"),
       "standalone.html must not use SVG foreignObject (tainted canvas risk)",
     );
-    const decodedHtml = html.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
-      String.fromCharCode(parseInt(hex, 16)),
-    );
+    const decodedHtml = html
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) =>
+        String.fromCharCode(parseInt(hex, 16)),
+      )
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+        String.fromCharCode(parseInt(hex, 16)),
+      );
     assert.ok(
       !html.includes("17 8 12 3 7 8"),
       "standalone.html must not render an upward upload arrow icon in onboarding",
     );
     assert.ok(
-      decodedHtml.includes("local-only-callout") &&
-        decodedHtml.includes("本地读取 antigravity 目录") &&
-        decodedHtml.includes("本地读取单个 JSONL") &&
-        decodedHtml.includes("Chrome/Safari 固定文案"),
-      "standalone.html should clarify local read-only controls and Chrome/Safari fixed picker wording",
+      html.includes("M4 20h16a2 2 0 0 0 2-2V8"),
+      "standalone.html should render a local folder SVG icon in onboarding",
+    );
+    assert.ok(
+      decodedHtml.includes("本地分析 Antigravity 用量与费用") &&
+        decodedHtml.includes("选择 antigravity 目录") &&
+        decodedHtml.includes("查看示例") &&
+        decodedHtml.includes("读取单个 JSONL") &&
+        decodedHtml.includes("系统弹窗若显示「上传」为浏览器固定文案，全程零网络发送，可断网验证。"),
+      "standalone.html should render minimalist onboarding controls and browser fixed-wording footnote",
+    );
+    assert.ok(
+      decodedHtml.includes("onboarding-trust-strip") &&
+        decodedHtml.includes("纯本地运行 · 无后台服务器") &&
+        decodedHtml.includes("不碰 OAuth 与内部接口 · 符合 Google 条款") &&
+        !decodedHtml.includes("local-only-callout") &&
+        !decodedHtml.includes("onboarding-trust-pills"),
+      "standalone.html should replace bulky onboarding callout/pills with compact trust strip",
     );
     assert.ok(
       decodedHtml.includes("切换目录") &&
