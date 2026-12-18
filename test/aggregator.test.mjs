@@ -149,6 +149,93 @@ describe("aggregator: JSONL parsing", () => {
     assert.equal(inferWorkspaceFromPath("/var/folders/xx/temp"), null);
     assert.equal(inferWorkspaceFromPath("/Users/alice/node_modules/esbuild/lib.js"), null);
     assert.equal(inferWorkspaceFromPath("/Users/alice/workspace"), null);
+
+    // Reject URLs, shell variables, ports, wildcards, single-char segments, domains, and bare user homes
+    assert.equal(inferWorkspaceFromPath("https://github.com/foo/bar"), null);
+    assert.equal(inferWorkspaceFromPath("http://${ANTIGRAVITY_LS_ADDRESS}/exa"), null);
+    assert.equal(inferWorkspaceFromPath("https://raw.githubusercontent.com/a/b"), null);
+    assert.equal(inferWorkspaceFromPath("https://registry.npmjs.org/pkg"), null);
+    assert.equal(inferWorkspaceFromPath("http://maven.example.com:8666/x"), null);
+    assert.equal(inferWorkspaceFromPath("s://github.com/foo/bar"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice"), null);
+    assert.equal(inferWorkspaceFromPath("/Users"), null);
+    assert.equal(inferWorkspaceFromPath("/home/bob"), null);
+    assert.equal(inferWorkspaceFromPath("C:\\Users\\alice"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/n/file.ts"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/s*/file.ts"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/${ANTIGRAVITY_LS_ADDRESS}/x"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/github.com/org/repo"), null);
+    assert.equal(inferWorkspaceFromPath("/Users/alice/Desktop/notes.txt"), null);
+    assert.equal(inferWorkspaceFromPath("/etc/hosts"), null);
+    assert.equal(inferWorkspaceFromPath("/usr/local/bin/node"), null);
+    assert.equal(
+      inferWorkspaceFromPath("/Users/alice/workspace/alice/real-repo/src/index.ts"),
+      "real-repo",
+    );
+    assert.equal(inferWorkspaceFromPath("/Users/alice/workspace/alice"), null);
+  });
+
+  it("never misclassifies URLs, env vars, ports, wildcards, or usernames in CommandLine and weights structured args higher", () => {
+    const dirtyCmdOnlyJsonl = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      model: "gemini-4-neon-high",
+      input_tokens: 1200,
+      cache_read_tokens: 3000,
+      output_tokens: 200,
+      created_at: "2026-12-17T10:00:00Z",
+      tool_calls: [
+        {
+          name: "run_command",
+          args: {
+            CommandLine: [
+              'curl -s "http://${ANTIGRAVITY_LS_ADDRESS}/exa"',
+              "curl -fsSL https://raw.githubusercontent.com/a/b/main/install.sh",
+              "npm view --registry=https://registry.npmjs.org/pkg",
+              "git clone https://github.com/foo/bar.git",
+              "curl http://maven.example.com:8666/x",
+              "ls /Users/alice && grep 's*' /tmp/n",
+            ].join(" && "),
+          },
+        },
+      ],
+    });
+
+    const parsedDirty = parseTranscriptJsonl(dirtyCmdOnlyJsonl, "dirty-cmd-1", {
+      tzOffsetMinutes: 0,
+    });
+    assert.equal(parsedDirty.inferredMeta.workspace, NO_WORKSPACE_LABEL);
+
+    // Structured tool path (weight 3) beats two CommandLine path hits (weight 1 + 1 = 2)
+    const weightedJsonl = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      model: "gemini-4-neon-high",
+      input_tokens: 1200,
+      cache_read_tokens: 3000,
+      output_tokens: 200,
+      created_at: "2026-12-17T10:05:00Z",
+      tool_calls: [
+        {
+          name: "run_command",
+          args: {
+            CommandLine:
+              "ls /Users/dev/workspace/other-repo/a && ls /Users/dev/workspace/other-repo/b && curl https://github.com/x/y",
+          },
+        },
+        {
+          name: "edit_file",
+          args: {
+            Path: "/Users/dev/workspace/github/primary-repo/src/main.ts",
+          },
+        },
+      ],
+    });
+
+    const parsedWeighted = parseTranscriptJsonl(weightedJsonl, "weighted-1", {
+      tzOffsetMinutes: 0,
+    });
+    assert.equal(parsedWeighted.inferredMeta.workspace, "primary-repo");
   });
 
   it("infers main/subagent role, highest-frequency workspace, and concise title from transcript.jsonl", () => {

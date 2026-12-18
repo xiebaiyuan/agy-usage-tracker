@@ -377,6 +377,22 @@ const INFER_SKIP_DIRS = new Set([
   "applications",
   "downloads",
   "node_modules",
+  "users",
+  "home",
+  "desktop",
+  "documents",
+  "movies",
+  "music",
+  "pictures",
+  "public",
+  "bin",
+  "sbin",
+  "lib",
+  "volumes",
+  "root",
+  "mnt",
+  "proc",
+  "sys",
 ]);
 
 const INFER_CONTAINER_DIRS = new Set([
@@ -407,8 +423,22 @@ const DIRECT_PATH_ARG_KEYS = [
   "DirectoryPath",
 ] as const;
 
-const COMMAND_LINE_PATH_RE =
-  /(?:\/(?:Users|home)\/[^\s"'`<>|;&()]+|[A-Za-z]:[\\/][^\s"'`<>|;&()]+)/g;
+const DIRECT_PATH_WEIGHT = 3;
+const COMMAND_LINE_PATH_WEIGHT = 1;
+
+const NON_FILE_URL_RE =
+  /\b(?!file:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>|;&()]+/g;
+
+const CMD_UNIX_PATH_RE =
+  /(?:^|[\s"'`=])(\/(?:Users|home)\/[^\s"'`<>|;&()]+)/g;
+
+const CMD_WIN_PATH_RE =
+  /(?:^|[\s"'`=])([A-Za-z]:\\[^\s"'`<>|;&()]+|[A-Za-z]:\/(?!\/)[^\s"'`<>|;&()]+)/g;
+
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const FORBIDDEN_WORKSPACE_CHARS_RE = /[$^*?:\\<>|"'{}\s]/;
+const DOMAIN_LIKE_RE =
+  /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|cn|gov|edu|app|ai|co|me|xyz)$/i;
 
 const NON_WORKSPACE_FILE_EXT_RE =
   /\.(?:txt|md|json|jsonl|log|sh|zsh|bash|py|ts|tsx|js|jsx|mjs|cjs|png|jpe?g|gif|svg|webp|pdf|html?|css|db|sqlite|zip|tar|gz|yaml|yml|toml|ini|env|lock)$/i;
@@ -437,17 +467,28 @@ function extractTitleFromUserInput(content: unknown): string {
 
 /**
  * Infer a readable project/workspace directory name from a local file or directory path
- * (supports macOS `/Users/...`, Linux `/home/...`, and Windows `C:\...`).
- * Returns null for system, temporary, config, or container-only paths.
+ * (supports macOS `/Users/<user>/...`, Linux `/home/<user>/...`, and Windows `C:\...`).
+ * Returns null for URLs, shell variables, system/temp/config dirs, or container-only paths.
  */
 export function inferWorkspaceFromPath(rawPath: string): string | null {
   if (typeof rawPath !== "string") return null;
   let cleaned = rawPath.trim();
   if (!cleaned) return null;
 
-  cleaned = cleaned
-    .replace(/^["'`]+|["'`,;:)\]]+$/g, "")
-    .replace(/^file:\/\/(?:localhost)?/i, "");
+  cleaned = cleaned.replace(/^["'`]+|["'`,;:)\]]+$/g, "");
+  if (!cleaned) return null;
+
+  // Reject any non-file:// URL scheme (e.g. http://, https://, ssh://, wss://)
+  if (SCHEME_PREFIX_RE.test(cleaned) && !/^file:\/\//i.test(cleaned)) {
+    return null;
+  }
+
+  cleaned = cleaned.replace(/^file:\/\/(?:localhost)?/i, "");
+
+  // Reject any remaining embedded scheme separator (e.g. truncated URLs like s://...)
+  if (cleaned.includes("://")) {
+    return null;
+  }
 
   try {
     cleaned = decodeURIComponent(cleaned);
@@ -455,7 +496,16 @@ export function inferWorkspaceFromPath(rawPath: string): string | null {
     // Keep raw path if percent-encoding is malformed
   }
 
-  cleaned = cleaned.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+  // Normalize file:///C:/... style paths and backslash separators
+  cleaned = cleaned.replace(/\\/g, "/");
+  if (cleaned.includes("://")) {
+    return null;
+  }
+  if (/^\/[A-Za-z]:\//.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+
+  cleaned = cleaned.replace(/\/+/g, "/").replace(/\/+$/, "");
   if (!cleaned) return null;
 
   const isWinAbs = /^[A-Za-z]:\//.test(cleaned);
@@ -466,33 +516,35 @@ export function inferWorkspaceFromPath(rawPath: string): string | null {
   if (rawSegments.length === 0) return null;
 
   let startIdx = 0;
+  let homeUsername: string | null = null;
   if (isWinAbs) {
     // Strip drive letter (e.g. "C:")
     startIdx = 1;
-    // Strip "Users/<username>" if present
-    if (
-      rawSegments.length > startIdx + 2 &&
-      rawSegments[startIdx].toLowerCase() === "users"
-    ) {
-      startIdx += 2;
+    if (rawSegments.length < 2) return null;
+    // Strip "Users/<username>" if present; require a subdirectory after <username>
+    if (rawSegments[1].toLowerCase() === "users") {
+      if (rawSegments.length < 4) return null;
+      homeUsername = rawSegments[2].toLowerCase();
+      startIdx = 3;
     }
   } else {
+    // Only accept user home paths on Unix: /Users/<user>/... or /home/<user>/...
     const firstLower = rawSegments[0].toLowerCase();
-    if (INFER_SKIP_DIRS.has(firstLower)) {
+    if (
+      (firstLower !== "users" && firstLower !== "home") ||
+      rawSegments.length < 3
+    ) {
       return null;
     }
-    if (
-      (firstLower === "users" || firstLower === "home") &&
-      rawSegments.length >= 2
-    ) {
-      startIdx = 2;
-    }
+    homeUsername = rawSegments[1].toLowerCase();
+    startIdx = 2;
   }
 
   const rest = rawSegments.slice(startIdx);
   if (rest.length === 0) return null;
 
-  // Walk past consecutive code container directories (e.g. workspace/github/<repo>)
+  // Walk past consecutive code container directories (e.g. workspace/github/<repo>
+  // or workspace/<org-same-as-username>/<repo>)
   let idx = 0;
   let passedContainer = false;
   while (idx < rest.length) {
@@ -501,7 +553,10 @@ export function inferWorkspaceFromPath(rawPath: string): string | null {
     if (INFER_SKIP_DIRS.has(lower) || seg.startsWith(".")) {
       return null;
     }
-    if (INFER_CONTAINER_DIRS.has(lower)) {
+    if (
+      INFER_CONTAINER_DIRS.has(lower) ||
+      (passedContainer && homeUsername && lower === homeUsername)
+    ) {
       passedContainer = true;
       idx += 1;
       continue;
@@ -514,10 +569,13 @@ export function inferWorkspaceFromPath(rawPath: string): string | null {
   const candidate = rest[idx];
   const candidateLower = candidate.toLowerCase();
   if (
-    !candidate ||
+    candidate.length < 2 ||
     candidate === "." ||
     candidate === ".." ||
     candidate.startsWith(".") ||
+    FORBIDDEN_WORKSPACE_CHARS_RE.test(candidate) ||
+    DOMAIN_LIKE_RE.test(candidate) ||
+    (homeUsername !== null && candidateLower === homeUsername) ||
     INFER_SKIP_DIRS.has(candidateLower) ||
     INFER_CONTAINER_DIRS.has(candidateLower)
   ) {
@@ -553,10 +611,14 @@ function parseToolCallArgs(rawArgs: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function recordWorkspaceHit(counts: Map<string, number>, rawPath: string): void {
+function recordWorkspaceHit(
+  counts: Map<string, number>,
+  rawPath: string,
+  weight: number,
+): void {
   const ws = inferWorkspaceFromPath(rawPath);
   if (ws) {
-    counts.set(ws, (counts.get(ws) ?? 0) + 1);
+    counts.set(ws, (counts.get(ws) ?? 0) + weight);
   }
 }
 
@@ -633,16 +695,31 @@ export function parseTranscriptJsonl(
         for (const key of DIRECT_PATH_ARG_KEYS) {
           const val = args[key];
           if (typeof val === "string" && val.length > 0) {
-            recordWorkspaceHit(workspaceCounts, val);
+            recordWorkspaceHit(workspaceCounts, val, DIRECT_PATH_WEIGHT);
           }
         }
 
         const cmdLine = args.CommandLine;
         if (typeof cmdLine === "string" && cmdLine.length > 0) {
-          COMMAND_LINE_PATH_RE.lastIndex = 0;
+          // Strip non-file:// URLs before extracting local paths so http:// / https://
+          // never get misread as Windows drive paths (p://, s://).
+          const sanitizedCmd = cmdLine.replace(NON_FILE_URL_RE, " ");
+          CMD_UNIX_PATH_RE.lastIndex = 0;
           let match: RegExpExecArray | null;
-          while ((match = COMMAND_LINE_PATH_RE.exec(cmdLine)) !== null) {
-            recordWorkspaceHit(workspaceCounts, match[0]);
+          while ((match = CMD_UNIX_PATH_RE.exec(sanitizedCmd)) !== null) {
+            recordWorkspaceHit(
+              workspaceCounts,
+              match[1],
+              COMMAND_LINE_PATH_WEIGHT,
+            );
+          }
+          CMD_WIN_PATH_RE.lastIndex = 0;
+          while ((match = CMD_WIN_PATH_RE.exec(sanitizedCmd)) !== null) {
+            recordWorkspaceHit(
+              workspaceCounts,
+              match[1],
+              COMMAND_LINE_PATH_WEIGHT,
+            );
           }
         }
       }
