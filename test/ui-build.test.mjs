@@ -37,7 +37,12 @@ const standaloneHtmlPath = path.join(root, "dist/standalone.html");
 function assertSelfContainedHtml(html, label) {
   assert.match(html, /^<!doctype html>/i, `${label} should start with <!doctype html>`);
   assert.ok(html.includes("<style>"), `${label} should inline CSS in <style>`);
-  assert.ok(html.includes('<script type="module">'), `${label} should inline JS module`);
+  assert.ok(html.includes("<script>"), `${label} should inline classic IIFE <script>`);
+  assert.doesNotMatch(
+    html,
+    /<script\b[^>]*\btype\s*=\s*["']module["']/i,
+    `${label} must not use <script type="module"> (incompatible with Safari file://)`,
+  );
   assert.ok(html.includes("</html>"), `${label} should close </html>`);
 
   // Strictly CSP default-src 'none' compatible: zero external scripts, stylesheets, or font imports
@@ -203,9 +208,18 @@ describe("ui build artifacts: self-contained MCP App & Standalone HTML", () => {
     assert.ok(
       html.includes("conversation_summaries.db-wal") &&
         html.includes("conversation_summaries") &&
+        html.includes("gen_metadata") &&
         decodedHtml.includes("日志推断元数据") &&
         !decodedHtml.includes("仅 JSONL 日志"),
-      "standalone.html should bundle pure-JS SQLite reader and inferred-metadata status copy",
+      "standalone.html should bundle pure-JS SQLite + Protobuf readers and inferred-metadata status copy",
+    );
+    assert.ok(
+      html.includes('for="agy-folder-input"') &&
+        html.includes('for="agy-file-input"') &&
+        html.includes(".sr-file-input{") &&
+        html.includes('"sr-file-input"') &&
+        !/agy-(?:folder|file)-input[^;{}]{0,220}display\s*=\s*["']none["']/i.test(html),
+      "standalone.html should use Safari-friendly <label for> controls and visually hidden .sr-file-input",
     );
     assertTrustAndComplianceStatements(html, "dist/standalone.html");
   });

@@ -11,7 +11,9 @@ import {
   extractWorkspaceName,
 } from "../src/core/aggregator.ts";
 import {
+  normalizeDisplayModelName,
   parseCreateTableColumns,
+  readConversationEventsFromDb,
   readConversationSummariesFromSqlite,
 } from "../src/core/sqlite-reader.ts";
 import { parseFileList } from "../src/ui/drag-drop.ts";
@@ -516,6 +518,292 @@ describe("sqlite-reader: pure TypeScript SQLite 3 + WAL parser", () => {
       assert.equal(byIdBrainOnly.get("conv-db-sub")?.workspace, "inferred-sub-repo");
       assert.equal(byIdBrainOnly.get("conv-db-sub")?.title, "检查 SQLite WAL 帧校验和");
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("decodes conversations/<id>.db (+ WAL) protobuf gen_metadata + steps and supports Safari parseFileList fallback with zero transcripts", async () => {
+    // Minimal Protobuf wire encoder for test fixtures
+    const encodeVarint = (n) => {
+      let v = BigInt(n);
+      const out = [];
+      do {
+        let byte = Number(v & 0x7fn);
+        v >>= 7n;
+        if (v > 0n) byte |= 0x80;
+        out.push(byte);
+      } while (v > 0n);
+      return out;
+    };
+    const concatBytes = (...chunks) => {
+      const total = chunks.reduce((s, c) => s + c.length, 0);
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        buf.set(c, off);
+        off += c.length;
+      }
+      return buf;
+    };
+    const pbVarint = (fieldNum, val) =>
+      new Uint8Array([...encodeVarint((fieldNum << 3) | 0), ...encodeVarint(val)]);
+    const pbBytes = (fieldNum, payload) => {
+      const b = typeof payload === "string" ? new TextEncoder().encode(payload) : payload;
+      return concatBytes(
+        new Uint8Array([...encodeVarint((fieldNum << 3) | 2), ...encodeVarint(b.length)]),
+        b,
+      );
+    };
+
+    const buildGenMetaBlob = ({ metaModelId, usageModelId, requestId, baseName, displayName }) => {
+      const usageSub = concatBytes(
+        usageModelId ? pbVarint(1, usageModelId) : new Uint8Array(0),
+        requestId ? pbBytes(7, requestId) : new Uint8Array(0),
+      );
+      const inner = concatBytes(
+        metaModelId ? pbVarint(3, metaModelId) : new Uint8Array(0),
+        usageSub.length ? pbBytes(4, usageSub) : new Uint8Array(0),
+        baseName ? pbBytes(19, baseName) : new Uint8Array(0),
+        displayName ? pbBytes(21, displayName) : new Uint8Array(0),
+      );
+      return pbBytes(1, inner);
+    };
+
+    const buildStepMetaBlob = ({
+      seconds,
+      usageModelId,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      requestId,
+      stepModelId,
+    }) => {
+      const tsSub = pbVarint(1, seconds);
+      const usageSub = concatBytes(
+        usageModelId ? pbVarint(1, usageModelId) : new Uint8Array(0),
+        inputTokens ? pbVarint(2, inputTokens) : new Uint8Array(0),
+        outputTokens ? pbVarint(3, outputTokens) : new Uint8Array(0),
+        cacheReadTokens ? pbVarint(5, cacheReadTokens) : new Uint8Array(0),
+        requestId ? pbBytes(7, requestId) : new Uint8Array(0),
+      );
+      return concatBytes(
+        pbBytes(1, tsSub),
+        pbBytes(9, usageSub),
+        stepModelId ? pbVarint(11, stepModelId) : new Uint8Array(0),
+      );
+    };
+
+    assert.equal(
+      normalizeDisplayModelName("Gemini 4 Neon (XHigh)", "gemini-4-neon"),
+      "gemini-4-neon-xhigh",
+    );
+    assert.equal(
+      normalizeDisplayModelName("Gemini 4 Hydrogen (High)", ""),
+      "gemini-4-hydrogen-high",
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-conv-db-"));
+    const convId = "conv-safari-001";
+    const convDbPath = path.join(tmpDir, `${convId}.db`);
+    const summaryDbPath = path.join(tmpDir, "conversation_summaries.db");
+    let convDb = null;
+
+    try {
+      // Build conversation_summaries.db
+      const sumDb = new DatabaseSync(summaryDbPath);
+      sumDb.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          workspace_uris TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          agent_name TEXT,
+          step_count INTEGER,
+          last_modified_time TEXT
+        );
+        INSERT INTO conversation_summaries VALUES (
+          '${convId}',
+          'Safari 本地模式完整会话',
+          '["file:///Users/dev/workspace/github/safari-compat-repo"]',
+          '',
+          0,
+          '',
+          3,
+          '2026-12-18T09:00:00Z'
+        );
+      `);
+      sumDb.close();
+      const summaryDbBytes = new Uint8Array(fs.readFileSync(summaryDbPath));
+
+      // Build WAL-mode conversations/<convId>.db matching real Antigravity schema
+      convDb = new DatabaseSync(convDbPath);
+      convDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE \`gen_metadata\` (
+          \`idx\` integer,
+          \`data\` blob,
+          \`size\` integer NOT NULL DEFAULT 0,
+          PRIMARY KEY (\`idx\`)
+        );
+        CREATE TABLE \`steps\` (
+          \`idx\` integer,
+          \`step_type\` integer NOT NULL DEFAULT 0,
+          \`metadata\` blob,
+          PRIMARY KEY (\`idx\`)
+        );
+      `);
+
+      const insGen = convDb.prepare(
+        "INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)",
+      );
+      const insStep = convDb.prepare(
+        "INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)",
+      );
+
+      // Baseline checkpointed step (Neon XHigh matched by requestId)
+      const g1 = buildGenMetaBlob({
+        metaModelId: 1535,
+        usageModelId: 1535,
+        requestId: "req-neon-1",
+        baseName: "gemini-4-neon",
+        displayName: "Gemini 4 Neon (XHigh)",
+      });
+      insGen.run(0, g1, g1.byteLength);
+      insStep.run(
+        1,
+        15,
+        buildStepMetaBlob({
+          seconds: 1797580800, // 2026-12-18T08:00:00Z
+          usageModelId: 1535,
+          inputTokens: 12000,
+          cacheReadTokens: 88000,
+          outputTokens: 1500,
+          requestId: "req-neon-1",
+        }),
+      );
+      convDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+      // Uncheckpointed WAL rows: Hydrogen XHigh (matched by modelId) + CHECKPOINT step
+      const g2 = buildGenMetaBlob({
+        metaModelId: 1528,
+        usageModelId: 1528,
+        requestId: "req-hydro-other",
+        baseName: "gemini-4-hydrogen",
+        displayName: "Gemini 4 Hydrogen (XHigh)",
+      });
+      insGen.run(1, g2, g2.byteLength);
+      insStep.run(
+        2,
+        15,
+        buildStepMetaBlob({
+          seconds: 1797581100, // 2026-12-18T08:05:00Z
+          usageModelId: 0,
+          stepModelId: 1528,
+          inputTokens: 3000,
+          cacheReadTokens: 7000,
+          outputTokens: 400,
+          requestId: "req-unmapped",
+        }),
+      );
+      insStep.run(
+        3,
+        23,
+        buildStepMetaBlob({
+          seconds: 1797581400, // 2026-12-18T08:10:00Z
+          usageModelId: 0,
+          inputTokens: 500,
+          cacheReadTokens: 20000,
+          outputTokens: 200,
+        }),
+      );
+      // Corrupt metadata blob row must be tolerated without throwing
+      insStep.run(4, 15, new Uint8Array([0xff, 0xff, 0x02, 0x7f]));
+
+      const convDbBytes = new Uint8Array(fs.readFileSync(convDbPath));
+      const convWalBytes = new Uint8Array(fs.readFileSync(`${convDbPath}-wal`));
+      convDb.close();
+      convDb = null;
+
+      // 1. Direct readConversationEventsFromDb verification
+      const events = readConversationEventsFromDb(
+        convDbBytes,
+        convWalBytes,
+        convId,
+        { tzOffsetMinutes: 0 },
+      );
+      assert.equal(events.length, 3);
+
+      assert.equal(events[0].stepIndex, 1);
+      assert.equal(events[0].rawModel, "gemini-4-neon-xhigh");
+      assert.equal(events[0].modelFamily, "gemini-4-neon");
+      assert.equal(events[0].effortTier, "xhigh");
+      assert.equal(events[0].inputTokens, 12000);
+      assert.equal(events[0].cacheReadTokens, 88000);
+      assert.equal(events[0].outputTokens, 1500);
+      assert.equal(events[0].timestampMs, 1797580800 * 1000);
+
+      assert.equal(events[1].stepIndex, 2);
+      assert.equal(events[1].rawModel, "gemini-4-hydrogen-xhigh");
+      assert.equal(events[1].modelFamily, "gemini-4-hydrogen");
+      assert.equal(events[1].effortTier, "xhigh");
+      assert.equal(events[1].inputTokens, 3000);
+      assert.equal(events[1].cacheReadTokens, 7000);
+      assert.equal(events[1].outputTokens, 400);
+
+      assert.equal(events[2].stepIndex, 3);
+      assert.equal(events[2].type, "CHECKPOINT");
+      assert.equal(events[2].modelFamily, "checkpoint");
+      assert.equal(events[2].billingModelFamily, "gemini-4-neon");
+      assert.equal(events[2].cacheReadTokens, 20000);
+
+      // Corrupt / empty DB tolerance
+      assert.deepEqual(
+        readConversationEventsFromDb(new Uint8Array([1, 2, 3]), null, "bad"),
+        [],
+      );
+
+      // 2. Safari simulation: parseFileList receives conversation_summaries.db + conversations/*.db
+      //    with ZERO transcript.jsonl files (because Safari omits hidden .system_generated)
+      const makeMockFile = (content, name, relativePath) => {
+        const file = new File([content], name);
+        Object.defineProperty(file, "webkitRelativePath", {
+          value: relativePath,
+          configurable: true,
+        });
+        return file;
+      };
+
+      const safariResult = await parseFileList([
+        makeMockFile(
+          summaryDbBytes,
+          "conversation_summaries.db",
+          "antigravity/conversation_summaries.db",
+        ),
+        makeMockFile(
+          convDbBytes,
+          `${convId}.db`,
+          `antigravity/conversations/${convId}.db`,
+        ),
+        makeMockFile(
+          convWalBytes,
+          `${convId}.db-wal`,
+          `antigravity/conversations/${convId}.db-wal`,
+        ),
+      ]);
+
+      assert.equal(safariResult.diagnostics.dbLoaded, true);
+      assert.equal(safariResult.diagnostics.dbWarning, undefined);
+      assert.equal(safariResult.events.length, 3);
+      assert.equal(safariResult.conversations.length, 1);
+      assert.equal(safariResult.conversations[0].title, "Safari 本地模式完整会话");
+      assert.equal(safariResult.conversations[0].workspace, "safari-compat-repo");
+      assert.equal(safariResult.conversations[0].role, "main");
+      const totalTokens = safariResult.events.reduce((s, e) => s + e.totalTokens, 0);
+      assert.equal(totalTokens, 12000 + 88000 + 1500 + 3000 + 7000 + 400 + 500 + 20000 + 200);
+    } finally {
+      if (convDb) convDb.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

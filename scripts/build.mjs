@@ -72,7 +72,7 @@ async function bundleBrowserEntry(entryFile, define = {}, stripModules = []) {
     bundle: true,
     platform: "browser",
     target: "es2022",
-    format: "esm",
+    format: "iife",
     minify: true,
     write: false,
     define,

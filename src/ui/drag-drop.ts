@@ -4,12 +4,16 @@
  */
 
 import {
+  NO_WORKSPACE_LABEL,
   REPORT_SCHEMA_VERSION,
   getDefaultTzOffsetMinutes,
   parseTranscriptJsonl,
 } from "../core/aggregator.ts";
 import { createDefaultPricingConfig } from "../core/pricing.ts";
-import { readConversationSummariesFromSqlite } from "../core/sqlite-reader.ts";
+import {
+  readConversationEventsFromDb,
+  readConversationSummariesFromSqlite,
+} from "../core/sqlite-reader.ts";
 import type {
   ConversationMeta,
   ScanDiagnostics,
@@ -61,6 +65,8 @@ interface DiscoveredBatch {
   transcripts: DiscoveredFile[];
   dbFiles: DiscoveredFile[];
   walFiles: DiscoveredFile[];
+  convDbFiles: DiscoveredFile[];
+  convDbWalFiles: DiscoveredFile[];
 }
 
 interface ScanWalkContext {
@@ -120,6 +126,38 @@ function isConversationDbPath(relPath: string): boolean {
 
 function isConversationDbWalPath(relPath: string): boolean {
   return getBaseNameLower(relPath) === "conversation_summaries.db-wal";
+}
+
+function isPerConversationDbPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length < 2) return false;
+  const parent = parts[parts.length - 2];
+  const base = parts[parts.length - 1];
+  return (
+    parent === "conversations" &&
+    base.endsWith(".db") &&
+    base !== "conversation_summaries.db"
+  );
+}
+
+function isPerConversationDbWalPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, "/").toLowerCase();
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length < 2) return false;
+  const parent = parts[parts.length - 2];
+  const base = parts[parts.length - 1];
+  return (
+    parent === "conversations" &&
+    base.endsWith(".db-wal") &&
+    base !== "conversation_summaries.db-wal"
+  );
+}
+
+function extractConversationIdFromDbPath(relPath: string): string {
+  const norm = relPath.replace(/\\/g, "/");
+  const base = norm.split("/").pop() ?? "";
+  return base.replace(/\.db(?:-wal)?$/i, "");
 }
 
 function selectBestDbPair(
@@ -439,6 +477,34 @@ async function probeConversationDir(
   return probeLogsDirForTranscript(convEntry, convPath, out, ctx, onScanUpdate);
 }
 
+async function scanConversationsDbDirectory(
+  convDirEntry: WebKitFileEntryLike,
+  convDirPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+  onScanUpdate?: (msg: string) => void,
+): Promise<void> {
+  const children = await readAllDirectoryEntries(convDirEntry, ctx);
+  for (const child of children) {
+    if (!child.isFile) continue;
+    const childPath = `${convDirPath}/${child.name}`;
+    if (isPerConversationDbPath(childPath)) {
+      const file = await readEntryAsFile(child, ctx);
+      if (file) {
+        out.convDbFiles.push({ file, relativePath: childPath });
+        if (out.convDbFiles.length % 10 === 0) {
+          onScanUpdate?.(`已发现 ${out.convDbFiles.length} 个会话数据库…`);
+        }
+      }
+    } else if (isPerConversationDbWalPath(childPath)) {
+      const file = await readEntryAsFile(child, ctx);
+      if (file) {
+        out.convDbWalFiles.push({ file, relativePath: childPath });
+      }
+    }
+  }
+}
+
 async function scanBrainDirectory(
   brainEntry: WebKitFileEntryLike,
   brainPath: string,
@@ -585,12 +651,37 @@ async function scanDroppedRootEntry(
       ctx,
       onScanUpdate,
     );
+    // Safari fallback: only inspect sibling conversations/*.db if brain/ yielded 0 transcripts
+    if (out.transcripts.length === 0) {
+      const convDir = await getChildDirectory(entry, "conversations", ctx);
+      if (convDir) {
+        await scanConversationsDbDirectory(
+          convDir,
+          `${currentPath}/${convDir.name}`,
+          out,
+          ctx,
+          onScanUpdate,
+        );
+      }
+    }
     return;
   }
 
   // 3. Dropped brain/ directly
   if (lowerName === "brain") {
     await scanBrainDirectory(entry, currentPath, out, ctx, onScanUpdate);
+    return;
+  }
+
+  // 3b. Dropped conversations/ directly
+  if (lowerName === "conversations") {
+    await scanConversationsDbDirectory(
+      entry,
+      currentPath,
+      out,
+      ctx,
+      onScanUpdate,
+    );
     return;
   }
 
@@ -641,80 +732,156 @@ async function parseDiscoveredFiles(
     }
   }
 
-  // 2. Deduplicate transcripts by conversationId, preferring compact transcript.jsonl over transcript_full.jsonl
-  const byConv = new Map<string, DiscoveredFile>();
-  for (let i = 0; i < batch.transcripts.length; i += 1) {
-    const item = batch.transcripts[i];
-    const convId = extractConversationIdFromPath(item.relativePath, i);
-    const existing = byConv.get(convId);
-    const isCompact =
-      item.relativePath.toLowerCase().endsWith("/transcript.jsonl") ||
-      item.relativePath.toLowerCase() === "transcript.jsonl";
-    if (!existing || isCompact) {
-      byConv.set(convId, item);
-    }
-  }
-
-  const entries = [...byConv.entries()];
   const allEvents: UsageEvent[] = [];
   const conversations: ConversationMeta[] = [];
   let malformedLinesSkipped = 0;
+  let totalSourceDirs = 0;
 
-  for (let i = 0; i < entries.length; i += 1) {
-    const [conversationId, { file }] = entries[i];
-    if (i % 6 === 0 || i === entries.length - 1) {
-      onProgress?.(`正在解析会话日志 ${i + 1} / ${entries.length}…`);
-      await new Promise((r) => setTimeout(r, 0));
+  if (batch.transcripts.length > 0) {
+    // 2a. Primary fast path: parse transcript.jsonl (zero overhead on Chrome/Firefox)
+    const byConv = new Map<string, DiscoveredFile>();
+    for (let i = 0; i < batch.transcripts.length; i += 1) {
+      const item = batch.transcripts[i];
+      const convId = extractConversationIdFromPath(item.relativePath, i);
+      const existing = byConv.get(convId);
+      const isCompact =
+        item.relativePath.toLowerCase().endsWith("/transcript.jsonl") ||
+        item.relativePath.toLowerCase() === "transcript.jsonl";
+      if (!existing || isCompact) {
+        byConv.set(convId, item);
+      }
     }
 
-    const text = await file.text();
-    const parsed = parseTranscriptJsonl(text, conversationId, { tzOffsetMinutes });
-    malformedLinesSkipped += parsed.malformedLines;
+    const entries = [...byConv.entries()];
+    totalSourceDirs = entries.length;
 
-    if (parsed.events.length > 0) {
-      allEvents.push(...parsed.events);
-      const lastEv = parsed.events[parsed.events.length - 1];
-      const dbMeta = dbMetaMap.get(conversationId);
+    for (let i = 0; i < entries.length; i += 1) {
+      const [conversationId, { file }] = entries[i];
+      if (i % 6 === 0 || i === entries.length - 1) {
+        onProgress?.(`正在解析会话日志 ${i + 1} / ${entries.length}…`);
+        await new Promise((r) => setTimeout(r, 0));
+      }
 
-      if (dbMeta) {
-        conversations.push({
-          ...dbMeta,
-          stepCount: dbMeta.stepCount || parsed.events.length,
-          lastModifiedTime: dbMeta.lastModifiedTime ?? lastEv?.createdAt ?? null,
-        });
-      } else {
-        // Layer 2 fallback: locally inferred workspace, role, and title from transcript.jsonl
-        const inferred = parsed.inferredMeta;
-        conversations.push({
+      const text = await file.text();
+      const parsed = parseTranscriptJsonl(text, conversationId, { tzOffsetMinutes });
+      malformedLinesSkipped += parsed.malformedLines;
+
+      if (parsed.events.length > 0) {
+        allEvents.push(...parsed.events);
+        const lastEv = parsed.events[parsed.events.length - 1];
+        const dbMeta = dbMetaMap.get(conversationId);
+
+        if (dbMeta) {
+          conversations.push({
+            ...dbMeta,
+            stepCount: dbMeta.stepCount || parsed.events.length,
+            lastModifiedTime: dbMeta.lastModifiedTime ?? lastEv?.createdAt ?? null,
+          });
+        } else {
+          // Layer 2 fallback: locally inferred workspace, role, and title from transcript.jsonl
+          const inferred = parsed.inferredMeta;
+          conversations.push({
+            conversationId,
+            title: inferred.title,
+            workspaceUris: [],
+            workspace: inferred.workspace,
+            parentConversationId: null,
+            nestingDepth: inferred.role === "subagent" ? 1 : 0,
+            agentName: "",
+            role: inferred.role,
+            stepCount: parsed.events.length,
+            lastModifiedTime: lastEv?.createdAt ?? null,
+          });
+        }
+      }
+    }
+  } else if (batch.convDbFiles.length > 0) {
+    // 2b. Safari fallback: parse non-hidden conversations/<id>.db (+ -wal) via pure-JS SQLite + Protobuf
+    const walByConv = new Map<string, DiscoveredFile>();
+    for (const item of batch.convDbWalFiles) {
+      const convId = extractConversationIdFromDbPath(item.relativePath);
+      if (convId) walByConv.set(convId, item);
+    }
+
+    const dbByConv = new Map<string, DiscoveredFile>();
+    for (const item of batch.convDbFiles) {
+      const convId = extractConversationIdFromDbPath(item.relativePath);
+      if (convId && !dbByConv.has(convId)) {
+        dbByConv.set(convId, item);
+      }
+    }
+
+    const convEntries = [...dbByConv.entries()];
+    totalSourceDirs = convEntries.length;
+
+    for (let i = 0; i < convEntries.length; i += 1) {
+      const [conversationId, { file }] = convEntries[i];
+      if (i % 4 === 0 || i === convEntries.length - 1) {
+        onProgress?.(`正在解析会话数据库 ${i + 1} / ${convEntries.length}…`);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+
+      try {
+        const dbBytes = new Uint8Array(await file.arrayBuffer());
+        const walItem = walByConv.get(conversationId);
+        const walBytes = walItem
+          ? new Uint8Array(await walItem.file.arrayBuffer())
+          : null;
+        const evs = readConversationEventsFromDb(
+          dbBytes,
+          walBytes,
           conversationId,
-          title: inferred.title,
-          workspaceUris: [],
-          workspace: inferred.workspace,
-          parentConversationId: null,
-          nestingDepth: inferred.role === "subagent" ? 1 : 0,
-          agentName: "",
-          role: inferred.role,
-          stepCount: parsed.events.length,
-          lastModifiedTime: lastEv?.createdAt ?? null,
-        });
+          { tzOffsetMinutes },
+        );
+        if (evs.length > 0) {
+          allEvents.push(...evs);
+          const lastEv = evs[evs.length - 1];
+          const dbMeta = dbMetaMap.get(conversationId);
+          if (dbMeta) {
+            conversations.push({
+              ...dbMeta,
+              stepCount: dbMeta.stepCount || evs.length,
+              lastModifiedTime:
+                dbMeta.lastModifiedTime ?? lastEv?.createdAt ?? null,
+            });
+          } else {
+            conversations.push({
+              conversationId,
+              title: conversationId.slice(0, 8),
+              workspaceUris: [],
+              workspace: NO_WORKSPACE_LABEL,
+              parentConversationId: null,
+              nestingDepth: 0,
+              agentName: "",
+              role: "main",
+              stepCount: evs.length,
+              lastModifiedTime: lastEv?.createdAt ?? null,
+            });
+          }
+        }
+      } catch {
+        // Ignore unreadable single conversation DB and continue
       }
     }
   }
 
   const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
+  const usedConvDbFallback =
+    batch.transcripts.length === 0 && batch.convDbFiles.length > 0;
   const diagnostics: ScanDiagnostics = {
     dataDir: rootLabel,
     scannedAt: new Date().toISOString(),
     scanDurationMs: durationMs,
-    totalBrainDirs: entries.length,
+    totalBrainDirs: totalSourceDirs,
     transcriptsParsed: conversations.length,
     malformedLinesSkipped,
     dbLoaded,
     ...(dbLoaded
       ? {}
       : {
-          dbWarning:
-            "当前仅读取了 brain/ 下的 transcript.jsonl，工作区与主/子代理已从日志自动推断；如需 100% 精确数据库标题与工作区，可选择/拖入上层 ~/.gemini/antigravity 目录（自动本地解析 conversation_summaries.db）。",
+          dbWarning: usedConvDbFallback
+            ? "当前仅读取了 conversations/*.db（未包含 conversation_summaries.db）；如需 100% 精确会话标题、工作区与主/子代理归属，请选择上层 ~/.gemini/antigravity 目录。"
+            : "当前仅读取了 brain/ 下的 transcript.jsonl，工作区与主/子代理已从日志自动推断；如需 100% 精确数据库标题与工作区，可选择/拖入上层 ~/.gemini/antigravity 目录（自动本地解析 conversation_summaries.db）。",
         }),
   };
 
@@ -775,6 +942,8 @@ export async function parseCapturedDrop(
     transcripts: [],
     dbFiles: [],
     walFiles: [],
+    convDbFiles: [],
+    convDbWalFiles: [],
   };
   const ctx: ScanWalkContext = {
     errors: new Set<string>(),
@@ -790,24 +959,32 @@ export async function parseCapturedDrop(
   }
 
   // Fallback to captured.files only when webkitGetAsEntry was unavailable
-  // OR when standalone JSONL files were dropped directly.
-  if (batch.transcripts.length === 0 && captured.files.length > 0) {
-    const hasUsableJsonl = captured.files.some((f) => {
+  // OR when standalone JSONL / conversations/*.db files were dropped directly.
+  if (
+    batch.transcripts.length === 0 &&
+    batch.convDbFiles.length === 0 &&
+    captured.files.length > 0
+  ) {
+    const hasUsableFiles = captured.files.some((f) => {
       const rel = f.webkitRelativePath || f.name;
-      return isTranscriptPath(rel) || isSingleJsonlFile(rel);
+      return (
+        isTranscriptPath(rel) ||
+        isSingleJsonlFile(rel) ||
+        isPerConversationDbPath(rel)
+      );
     });
-    if (captured.entries.length === 0 || hasUsableJsonl) {
+    if (captured.entries.length === 0 || hasUsableFiles) {
       return parseFileList(captured.files, onProgress);
     }
   }
 
-  if (batch.transcripts.length === 0) {
+  if (batch.transcripts.length === 0 && batch.convDbFiles.length === 0) {
     const isFileProtocol =
       typeof window !== "undefined" && window.location?.protocol === "file:";
     if (ctx.errors.size > 0) {
       const errNames = [...ctx.errors].join(" / ");
       throw new Error(
-        `浏览器安全限制阻止了拖拽读取该目录（${errNames}）。请改点「本地读取 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。`,
+        `浏览器安全限制阻止了拖拽读取该目录（${errNames}）。请改点「选择 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。`,
       );
     }
     if (
@@ -816,11 +993,11 @@ export async function parseCapturedDrop(
       ctx.totalEntriesRead === 0
     ) {
       throw new Error(
-        "浏览器安全限制阻止了在 file:// 本地页面中拖拽读取该目录（读取到 0 项）。请改点「本地读取 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。",
+        "浏览器安全限制阻止了在 file:// 本地页面中拖拽读取该目录（读取到 0 项）。请改点「选择 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。",
       );
     }
     throw new Error(
-      "未找到 transcript.jsonl 文件。请拖入 ~/.gemini/antigravity、~/.gemini/antigravity/brain 目录或单个 transcript.jsonl 文件。",
+      "未找到 transcript.jsonl 或 conversations/*.db 文件。请拖入 ~/.gemini/antigravity、~/.gemini/antigravity/brain 目录或单个 transcript.jsonl 文件。",
     );
   }
 
@@ -843,6 +1020,8 @@ export async function parseFileList(
     transcripts: [],
     dbFiles: [],
     walFiles: [],
+    convDbFiles: [],
+    convDbWalFiles: [],
   };
   let rootLabel = "本地选择目录";
 
@@ -859,13 +1038,17 @@ export async function parseFileList(
       batch.dbFiles.push({ file, relativePath: rel });
     } else if (isConversationDbWalPath(rel)) {
       batch.walFiles.push({ file, relativePath: rel });
+    } else if (isPerConversationDbPath(rel)) {
+      batch.convDbFiles.push({ file, relativePath: rel });
+    } else if (isPerConversationDbWalPath(rel)) {
+      batch.convDbWalFiles.push({ file, relativePath: rel });
     } else if (isTranscriptPath(rel)) {
       batch.transcripts.push({ file, relativePath: rel });
     }
   }
 
   // If user selected standalone .jsonl file(s) directly
-  if (batch.transcripts.length === 0) {
+  if (batch.transcripts.length === 0 && batch.convDbFiles.length === 0) {
     for (const file of files) {
       const rel = file.webkitRelativePath || file.name;
       if (isSingleJsonlFile(rel)) {
@@ -874,9 +1057,9 @@ export async function parseFileList(
     }
   }
 
-  if (batch.transcripts.length === 0) {
+  if (batch.transcripts.length === 0 && batch.convDbFiles.length === 0) {
     throw new Error(
-      "所选目录中未包含 transcript.jsonl。请选择 ~/.gemini/antigravity 或 ~/.gemini/antigravity/brain 目录。",
+      "所选目录中未包含 transcript.jsonl 或 conversations/*.db。请选择 ~/.gemini/antigravity 或 ~/.gemini/antigravity/brain 目录。",
     );
   }
 

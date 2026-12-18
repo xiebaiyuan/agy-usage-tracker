@@ -177,6 +177,17 @@ select {
   color: inherit;
 }
 
+/* Visually hidden file inputs (never display:none so Safari file:// label activation works reliably) */
+.sr-file-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 @keyframes agyFadeUp {
   from {
     opacity: 0;
@@ -402,6 +413,7 @@ select {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  user-select: none;
   white-space: nowrap;
   text-decoration: none;
   box-shadow: var(--card-inset-highlight);
@@ -590,6 +602,7 @@ select {
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  user-select: none;
   white-space: nowrap;
   transition:
     background-color 0.22s var(--ease-spring),
@@ -1772,6 +1785,9 @@ select {
   font-size: 12px;
   font-weight: 450;
   cursor: pointer;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
   transition:
     color 0.16s var(--ease-spring),
     background-color 0.16s var(--ease-spring);

@@ -7,8 +7,14 @@
  * (+ optional `-wal` write-ahead log) without touching external libraries or WASM.
  */
 
-import { deriveConversationRole, extractWorkspaceName } from "./aggregator.ts";
-import type { ConversationMeta } from "./types.ts";
+import {
+  deriveConversationRole,
+  extractWorkspaceName,
+  getDefaultTzOffsetMinutes,
+  toZonedDateParts,
+} from "./aggregator.ts";
+import { normalizeModelName } from "./pricing.ts";
+import type { ConversationMeta, UsageEvent } from "./types.ts";
 
 const SQLITE_MAGIC = [
   0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
@@ -574,6 +580,7 @@ function stripSqlComments(sql: string): string {
  */
 function extractColumnNameFromDefinition(def: string): {
   name: string;
+  isIntegerType: boolean;
   isIntegerPrimaryKey: boolean;
 } | null {
   const trimmed = def.trim();
@@ -616,8 +623,28 @@ function extractColumnNameFromDefinition(def: string): {
   }
 
   if (!name) return null;
+  const isIntegerType = /^INTEGER\b/i.test(rest);
   const isIntegerPrimaryKey = /^INTEGER\s+PRIMARY\s+KEY\b/i.test(rest);
-  return { name, isIntegerPrimaryKey };
+  return { name, isIntegerType, isIntegerPrimaryKey };
+}
+
+function extractSingleTablePrimaryKeyColumn(part: string): string | null {
+  const match =
+    /^(?:CONSTRAINT\s+(?:`[^`]+`|"[^"]+"|'[^']+'|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s+)?PRIMARY\s+KEY\s*\(([^,()]+)\)/i.exec(
+      part.trim(),
+    );
+  if (!match) return null;
+  const inner = match[1].trim().replace(/\s+(?:ASC|DESC)\b/i, "").trim();
+  if (!inner) return null;
+  const first = inner[0];
+  if (first === "`" || first === '"' || first === "'") {
+    const end = inner.lastIndexOf(first);
+    if (end > 0) return inner.slice(1, end).toLowerCase();
+  }
+  if (first === "[" && inner.endsWith("]")) {
+    return inner.slice(1, -1).toLowerCase();
+  }
+  return inner.toLowerCase();
 }
 
 /**
@@ -714,15 +741,28 @@ export function parseCreateTableColumns(sql: string): {
   parts.push(body.slice(segStart));
 
   const columns: string[] = [];
+  const integerTypeCols = new Set<string>();
   let integerPkIndex = -1;
+  let tablePkCol: string | null = null;
+
   for (const part of parts) {
     const parsed = extractColumnNameFromDefinition(part);
     if (parsed) {
+      const lowerName = parsed.name.toLowerCase();
+      if (parsed.isIntegerType) {
+        integerTypeCols.add(lowerName);
+      }
       if (parsed.isIntegerPrimaryKey && integerPkIndex === -1) {
         integerPkIndex = columns.length;
       }
-      columns.push(parsed.name.toLowerCase());
+      columns.push(lowerName);
+    } else if (!tablePkCol) {
+      tablePkCol = extractSingleTablePrimaryKeyColumn(part);
     }
+  }
+
+  if (integerPkIndex === -1 && tablePkCol && integerTypeCols.has(tablePkCol)) {
+    integerPkIndex = columns.indexOf(tablePkCol);
   }
 
   return { columns, integerPkIndex };
@@ -734,6 +774,85 @@ function hasValidSqliteMagic(dbBytes: Uint8Array): boolean {
     if (dbBytes[i] !== SQLITE_MAGIC[i]) return false;
   }
   return true;
+}
+
+interface SqliteMasterTableInfo {
+  rootPage: number;
+  sql: string;
+}
+
+function openReadOnlyPager(
+  dbBytes: Uint8Array,
+  walBytes?: Uint8Array | null,
+): SqliteReadOnlyPager | null {
+  if (!(dbBytes instanceof Uint8Array) || !hasValidSqliteMagic(dbBytes)) {
+    return null;
+  }
+
+  const rawPageSize = readUint16BE(dbBytes, 16);
+  const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    return null;
+  }
+
+  const walPages =
+    walBytes instanceof Uint8Array && walBytes.byteLength >= WAL_HEADER_SIZE
+      ? parseWalPages(walBytes, pageSize)
+      : new Map<number, Uint8Array>();
+
+  // Prefer page 1 from WAL if committed there
+  const page1 = walPages.get(1) ?? dbBytes;
+  const reservedSpace = page1[20] ?? dbBytes[20];
+  const usableSize = pageSize - reservedSpace;
+  if (usableSize < 480) {
+    return null;
+  }
+  const textEncoding = readUint32BE(page1, 56) || 1;
+
+  return new SqliteReadOnlyPager(
+    dbBytes,
+    walPages,
+    pageSize,
+    usableSize,
+    textEncoding,
+  );
+}
+
+function findTablesInMaster(
+  pager: SqliteReadOnlyPager,
+): Map<string, SqliteMasterTableInfo> {
+  const tables = new Map<string, SqliteMasterTableInfo>();
+  pager.scanTableBTree(1, ({ values }) => {
+    const type = values[0];
+    const name = values[1];
+    const rootPage = values[3];
+    const sql = values[4];
+    if (
+      type === "table" &&
+      typeof name === "string" &&
+      typeof rootPage === "number" &&
+      Number.isInteger(rootPage) &&
+      rootPage >= 2 &&
+      typeof sql === "string"
+    ) {
+      tables.set(name.toLowerCase(), { rootPage, sql });
+    }
+  });
+  return tables;
+}
+
+function getColumnValue(
+  values: SqliteValue[],
+  rowId: number,
+  colIndex: number | undefined,
+  integerPkIndex: number,
+): SqliteValue | undefined {
+  if (colIndex === undefined || colIndex >= values.length) return undefined;
+  const v = values[colIndex];
+  if (v === null && colIndex === integerPkIndex) {
+    return rowId;
+  }
+  return v;
 }
 
 /**
@@ -749,70 +868,15 @@ export function readConversationSummariesFromSqlite(
 ): Map<string, ConversationMeta> {
   const result = new Map<string, ConversationMeta>();
   try {
-    if (!(dbBytes instanceof Uint8Array) || !hasValidSqliteMagic(dbBytes)) {
-      return result;
-    }
+    const pager = openReadOnlyPager(dbBytes, walBytes);
+    if (!pager) return result;
 
-    const rawPageSize = readUint16BE(dbBytes, 16);
-    const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
-    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
-      return result;
-    }
+    const tables = findTablesInMaster(pager);
+    const summaryTable = tables.get("conversation_summaries");
+    if (!summaryTable) return result;
 
-    const walPages =
-      walBytes instanceof Uint8Array && walBytes.byteLength >= WAL_HEADER_SIZE
-        ? parseWalPages(walBytes, pageSize)
-        : new Map<number, Uint8Array>();
-
-    // Prefer page 1 from WAL if committed there
-    const page1 = walPages.get(1) ?? dbBytes;
-    const reservedSpace = page1[20] ?? dbBytes[20];
-    const usableSize = pageSize - reservedSpace;
-    if (usableSize < 480) {
-      return result;
-    }
-    const textEncoding = readUint32BE(page1, 56) || 1;
-
-    const pager = new SqliteReadOnlyPager(
-      dbBytes,
-      walPages,
-      pageSize,
-      usableSize,
-      textEncoding,
-    );
-
-    // 1. Scan sqlite_master (rootPage = 1) to locate conversation_summaries
-    let targetRootPage = 0;
-    let targetCreateSql = "";
-
-    pager.scanTableBTree(1, ({ values }) => {
-      if (targetRootPage > 0) return;
-      const type = values[0];
-      const name = values[1];
-      const rootPage = values[3];
-      const sql = values[4];
-      if (
-        type === "table" &&
-        typeof name === "string" &&
-        name.toLowerCase() === "conversation_summaries" &&
-        typeof rootPage === "number" &&
-        Number.isInteger(rootPage) &&
-        rootPage >= 2 &&
-        typeof sql === "string"
-      ) {
-        targetRootPage = rootPage;
-        targetCreateSql = sql;
-      }
-    });
-
-    if (targetRootPage < 2 || !targetCreateSql) {
-      return result;
-    }
-
-    const { columns, integerPkIndex } = parseCreateTableColumns(targetCreateSql);
-    if (columns.length === 0) {
-      return result;
-    }
+    const { columns, integerPkIndex } = parseCreateTableColumns(summaryTable.sql);
+    if (columns.length === 0) return result;
 
     const colIdx = new Map<string, number>();
     for (let i = 0; i < columns.length; i += 1) {
@@ -820,9 +884,8 @@ export function readConversationSummariesFromSqlite(
     }
 
     const idxConvId = colIdx.get("conversation_id");
-    if (idxConvId === undefined) {
-      return result;
-    }
+    if (idxConvId === undefined) return result;
+
     const idxTitle = colIdx.get("title");
     const idxWorkspaceUris = colIdx.get("workspace_uris");
     const idxParentId = colIdx.get("parent_conversation_id");
@@ -831,54 +894,70 @@ export function readConversationSummariesFromSqlite(
     const idxStepCount = colIdx.get("step_count");
     const idxLastModified = colIdx.get("last_modified_time");
 
-    const getVal = (
-      values: SqliteValue[],
-      rowId: number,
-      idx: number | undefined,
-    ): SqliteValue | undefined => {
-      if (idx === undefined || idx >= values.length) return undefined;
-      const v = values[idx];
-      if (v === null && idx === integerPkIndex) {
-        return rowId;
-      }
-      return v;
-    };
-
-    // 2. Scan conversation_summaries table B-Tree
-    pager.scanTableBTree(targetRootPage, ({ rowId, values }) => {
-      const rawId = getVal(values, rowId, idxConvId);
+    pager.scanTableBTree(summaryTable.rootPage, ({ rowId, values }) => {
+      const rawId = getColumnValue(values, rowId, idxConvId, integerPkIndex);
       const conversationId = typeof rawId === "string" ? rawId.trim() : "";
       if (!conversationId) return;
 
-      const rawTitleVal = getVal(values, rowId, idxTitle);
+      const rawTitleVal = getColumnValue(values, rowId, idxTitle, integerPkIndex);
       const rawTitle =
         typeof rawTitleVal === "string" ? rawTitleVal.trim() : "";
 
-      const rawWorkspaceUris = getVal(values, rowId, idxWorkspaceUris);
+      const rawWorkspaceUris = getColumnValue(
+        values,
+        rowId,
+        idxWorkspaceUris,
+        integerPkIndex,
+      );
       const { workspaceUris, workspace } = extractWorkspaceName(rawWorkspaceUris);
 
-      const rawParentVal = getVal(values, rowId, idxParentId);
+      const rawParentVal = getColumnValue(
+        values,
+        rowId,
+        idxParentId,
+        integerPkIndex,
+      );
       const rawParent =
         typeof rawParentVal === "string" ? rawParentVal.trim() : "";
       const parentConversationId = rawParent.length > 0 ? rawParent : null;
 
-      const rawDepthVal = getVal(values, rowId, idxNestingDepth);
+      const rawDepthVal = getColumnValue(
+        values,
+        rowId,
+        idxNestingDepth,
+        integerPkIndex,
+      );
       const nestingDepth =
         typeof rawDepthVal === "number" && Number.isFinite(rawDepthVal)
           ? Math.max(0, Math.floor(rawDepthVal))
           : 0;
 
-      const rawAgentVal = getVal(values, rowId, idxAgentName);
+      const rawAgentVal = getColumnValue(
+        values,
+        rowId,
+        idxAgentName,
+        integerPkIndex,
+      );
       const agentName =
         typeof rawAgentVal === "string" ? rawAgentVal.trim() : "";
 
-      const rawStepVal = getVal(values, rowId, idxStepCount);
+      const rawStepVal = getColumnValue(
+        values,
+        rowId,
+        idxStepCount,
+        integerPkIndex,
+      );
       const stepCount =
         typeof rawStepVal === "number" && Number.isFinite(rawStepVal)
           ? Math.max(0, Math.floor(rawStepVal))
           : 0;
 
-      const rawLastModVal = getVal(values, rowId, idxLastModified);
+      const rawLastModVal = getColumnValue(
+        values,
+        rowId,
+        idxLastModified,
+        integerPkIndex,
+      );
       const lastModifiedTime =
         typeof rawLastModVal === "string" && rawLastModVal.trim().length > 0
           ? rawLastModVal.trim()
@@ -901,5 +980,373 @@ export function readConversationSummariesFromSqlite(
     return result;
   } catch {
     return result;
+  }
+}
+
+// --- Zero-Dependency Protobuf Wire-Format Reader (for conversations/<id>.db) ---
+
+interface ProtoFieldVisitor {
+  (
+    fieldNumber: number,
+    wireType: number,
+    varintValue: number,
+    bytesValue: Uint8Array | null,
+  ): void;
+}
+
+function readProtoVarint(
+  bytes: Uint8Array,
+  start: number,
+): { value: number; bigValue: bigint; nextOffset: number } | null {
+  let acc = 0n;
+  let shift = 0n;
+  let pos = start;
+  for (let i = 0; i < 10; i += 1) {
+    if (pos >= bytes.byteLength) return null;
+    const b = bytes[pos];
+    pos += 1;
+    acc |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) {
+      return { value: Number(acc), bigValue: acc, nextOffset: pos };
+    }
+    shift += 7n;
+  }
+  return null;
+}
+
+/**
+ * Iterate protobuf wire fields safely with strict bounds checks.
+ * Stops cleanly on truncated or malformed payloads without throwing.
+ */
+function forEachProtoField(bytes: Uint8Array, visit: ProtoFieldVisitor): void {
+  let pos = 0;
+  const len = bytes.byteLength;
+  while (pos < len) {
+    const tagVar = readProtoVarint(bytes, pos);
+    if (!tagVar || tagVar.bigValue <= 0n) break;
+    pos = tagVar.nextOffset;
+
+    const fieldNumber = Number(tagVar.bigValue >> 3n);
+    const wireType = Number(tagVar.bigValue & 7n);
+    if (fieldNumber <= 0) break;
+
+    if (wireType === 0) {
+      const valVar = readProtoVarint(bytes, pos);
+      if (!valVar) break;
+      pos = valVar.nextOffset;
+      visit(fieldNumber, 0, valVar.value, null);
+    } else if (wireType === 1) {
+      if (pos + 8 > len) break;
+      pos += 8;
+      visit(fieldNumber, 1, 0, null);
+    } else if (wireType === 2) {
+      const sizeVar = readProtoVarint(bytes, pos);
+      if (!sizeVar || sizeVar.value < 0) break;
+      pos = sizeVar.nextOffset;
+      const end = pos + sizeVar.value;
+      if (end > len) break;
+      const slice = bytes.subarray(pos, end);
+      pos = end;
+      visit(fieldNumber, 2, 0, slice);
+    } else if (wireType === 5) {
+      if (pos + 4 > len) break;
+      pos += 4;
+      visit(fieldNumber, 5, 0, null);
+    } else {
+      break;
+    }
+  }
+}
+
+function decodeProtoUtf8(bytes: Uint8Array | null): string {
+  if (!bytes || bytes.byteLength === 0) return "";
+  try {
+    return utf8Decoder.decode(bytes).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Normalize display model names from `gen_metadata` (e.g. "Gemini 4 Neon (XHigh)")
+ * into standard transcript rawModel format (e.g. "gemini-4-neon-xhigh").
+ */
+export function normalizeDisplayModelName(
+  displayName: string,
+  baseName?: string,
+): string | null {
+  const disp = displayName.trim();
+  if (disp) {
+    const normalized = disp
+      .replace(/\s*\(([^)]+)\)\s*/g, " $1 ")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+    if (normalized) return normalized;
+  }
+  const base = (baseName ?? "").trim().toLowerCase();
+  return base || null;
+}
+
+function parseGenMetadataBlob(
+  blob: Uint8Array,
+  requestIdToModel: Map<string, string>,
+  modelIdToModel: Map<number, string>,
+): void {
+  forEachProtoField(blob, (fieldNum, wireType, _v, subBytes) => {
+    if (fieldNum !== 1 || wireType !== 2 || !subBytes) return;
+
+    let metaModelId = 0;
+    let usageModelId = 0;
+    let requestId = "";
+    let baseName = "";
+    let displayName = "";
+
+    forEachProtoField(subBytes, (sf, sw, sv, sb) => {
+      if (sf === 3 && sw === 0) {
+        metaModelId = sv;
+      } else if (sf === 4 && sw === 2 && sb) {
+        forEachProtoField(sb, (uf, uw, uv, ub) => {
+          if (uf === 1 && uw === 0) usageModelId = uv;
+          else if (uf === 7 && uw === 2) requestId = decodeProtoUtf8(ub);
+        });
+      } else if (sf === 19 && sw === 2) {
+        baseName = decodeProtoUtf8(sb);
+      } else if (sf === 21 && sw === 2) {
+        displayName = decodeProtoUtf8(sb);
+      }
+    });
+
+    const rawModel = normalizeDisplayModelName(displayName, baseName);
+    if (!rawModel) return;
+    if (requestId) {
+      requestIdToModel.set(requestId, rawModel);
+    }
+    if (usageModelId > 0) {
+      modelIdToModel.set(usageModelId, rawModel);
+    }
+    if (metaModelId > 0) {
+      modelIdToModel.set(metaModelId, rawModel);
+    }
+  });
+}
+
+function parseStepMetadataBlob(blob: Uint8Array): {
+  timestampMs: number;
+  usageModelId: number;
+  stepModelId: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  requestId: string;
+} {
+  let seconds = 0;
+  let nanos = 0;
+  let usageModelId = 0;
+  let stepModelId = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let requestId = "";
+
+  forEachProtoField(blob, (fieldNum, wireType, val, subBytes) => {
+    if (fieldNum === 1 && wireType === 2 && subBytes) {
+      forEachProtoField(subBytes, (tf, tw, tv) => {
+        if (tf === 1 && tw === 0) seconds = tv;
+        else if (tf === 2 && tw === 0) nanos = tv;
+      });
+    } else if (fieldNum === 9 && wireType === 2 && subBytes) {
+      forEachProtoField(subBytes, (uf, uw, uv, ub) => {
+        if (uf === 1 && uw === 0) usageModelId = uv;
+        else if (uf === 2 && uw === 0) inputTokens = Math.max(0, Math.floor(uv));
+        else if (uf === 3 && uw === 0) outputTokens = Math.max(0, Math.floor(uv));
+        else if (uf === 5 && uw === 0) cacheReadTokens = Math.max(0, Math.floor(uv));
+        else if (uf === 7 && uw === 2) requestId = decodeProtoUtf8(ub);
+      });
+    } else if (fieldNum === 11 && wireType === 0) {
+      stepModelId = val;
+    }
+  });
+
+  const timestampMs =
+    seconds > 0 ? seconds * 1000 + Math.floor(Math.max(0, nanos) / 1_000_000) : Number.NaN;
+
+  return {
+    timestampMs,
+    usageModelId,
+    stepModelId,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    requestId,
+  };
+}
+
+/**
+ * Pure TypeScript fallback parser for Antigravity `conversations/<conversationId>.db` (+ `-wal`).
+ * Used when browsers (such as Safari `<input webkitdirectory>`) skip hidden `.system_generated`
+ * directories and cannot access `brain/<id>/.system_generated/logs/transcript.jsonl`.
+ *
+ * Never throws on corrupt or missing-table databases; returns `[]` on failure.
+ */
+export function readConversationEventsFromDb(
+  dbBytes: Uint8Array,
+  walBytes: Uint8Array | null,
+  conversationId: string,
+  options?: { tzOffsetMinutes?: number },
+): UsageEvent[] {
+  const events: UsageEvent[] = [];
+  try {
+    const pager = openReadOnlyPager(dbBytes, walBytes);
+    if (!pager) return events;
+
+    const tzOffsetMinutes =
+      options?.tzOffsetMinutes ?? getDefaultTzOffsetMinutes();
+    const tables = findTablesInMaster(pager);
+
+    const requestIdToModel = new Map<string, string>();
+    const modelIdToModel = new Map<number, string>();
+
+    // 1. Build requestId -> rawModel and modelId -> rawModel from gen_metadata
+    const genMetaTable = tables.get("gen_metadata");
+    if (genMetaTable) {
+      const { columns, integerPkIndex } = parseCreateTableColumns(
+        genMetaTable.sql,
+      );
+      const dataIdx = columns.indexOf("data");
+      if (dataIdx >= 0) {
+        pager.scanTableBTree(genMetaTable.rootPage, ({ rowId, values }) => {
+          const dataVal = getColumnValue(values, rowId, dataIdx, integerPkIndex);
+          if (dataVal instanceof Uint8Array && dataVal.byteLength > 0) {
+            parseGenMetadataBlob(dataVal, requestIdToModel, modelIdToModel);
+          }
+        });
+      }
+    }
+
+    // 2. Scan steps table and decode Usage + Timestamp protobuf fields
+    const stepsTable = tables.get("steps");
+    if (!stepsTable) return events;
+
+    const { columns: stepCols, integerPkIndex: stepIntPk } =
+      parseCreateTableColumns(stepsTable.sql);
+    const idxCol = stepCols.indexOf("idx");
+    const stepTypeCol = stepCols.indexOf("step_type");
+    const metadataCol = stepCols.indexOf("metadata");
+    if (metadataCol < 0) return events;
+
+    const modelTokenTotals = new Map<string, { tokens: number; count: number }>();
+
+    pager.scanTableBTree(stepsTable.rootPage, ({ rowId, values }) => {
+      const metaVal = getColumnValue(values, rowId, metadataCol, stepIntPk);
+      if (!(metaVal instanceof Uint8Array) || metaVal.byteLength === 0) return;
+
+      const parsed = parseStepMetadataBlob(metaVal);
+      const totalTokens =
+        parsed.inputTokens + parsed.cacheReadTokens + parsed.outputTokens;
+      if (totalTokens <= 0) return;
+      if (!Number.isFinite(parsed.timestampMs)) return;
+
+      const rawIdx =
+        idxCol >= 0 ? getColumnValue(values, rowId, idxCol, stepIntPk) : rowId;
+      const stepIndex =
+        typeof rawIdx === "number" && Number.isFinite(rawIdx)
+          ? Math.floor(rawIdx)
+          : null;
+
+      const rawStepType =
+        stepTypeCol >= 0
+          ? getColumnValue(values, rowId, stepTypeCol, stepIntPk)
+          : null;
+      const isCheckpointStep = rawStepType === 23;
+
+      const lookupModel =
+        (parsed.requestId ? requestIdToModel.get(parsed.requestId) : undefined) ??
+        (parsed.usageModelId > 0
+          ? modelIdToModel.get(parsed.usageModelId)
+          : undefined) ??
+        (parsed.stepModelId > 0
+          ? modelIdToModel.get(parsed.stepModelId)
+          : undefined) ??
+        null;
+
+      const eventType =
+        isCheckpointStep || !lookupModel ? "CHECKPOINT" : "PLANNER_RESPONSE";
+      const normalized = normalizeModelName(
+        isCheckpointStep ? null : lookupModel,
+        eventType,
+      );
+
+      if (
+        normalized.modelFamily !== "checkpoint" &&
+        normalized.modelFamily !== "unknown"
+      ) {
+        const prev = modelTokenTotals.get(normalized.modelFamily) ?? {
+          tokens: 0,
+          count: 0,
+        };
+        prev.tokens += totalTokens;
+        prev.count += 1;
+        modelTokenTotals.set(normalized.modelFamily, prev);
+      }
+
+      const createdAt = new Date(parsed.timestampMs).toISOString();
+      const parts = toZonedDateParts(parsed.timestampMs, tzOffsetMinutes);
+
+      events.push({
+        conversationId,
+        stepIndex,
+        type: eventType,
+        rawModel: normalized.rawModel,
+        modelFamily: normalized.modelFamily,
+        effortTier: normalized.effortTier,
+        billingModelFamily: normalized.modelFamily,
+        inputTokens: parsed.inputTokens,
+        cacheReadTokens: parsed.cacheReadTokens,
+        outputTokens: parsed.outputTokens,
+        totalTokens,
+        createdAt,
+        timestampMs: parsed.timestampMs,
+        dateKey: parts.dateKey,
+        monthKey: parts.monthKey,
+        weekKey: parts.weekKey,
+      });
+    });
+
+    // Resolve dominant model for checkpoint billing attribution
+    let dominantModelFamily: string | null = null;
+    let bestTokens = -1;
+    let bestCount = -1;
+    for (const [family, stats] of modelTokenTotals.entries()) {
+      if (
+        stats.tokens > bestTokens ||
+        (stats.tokens === bestTokens && stats.count > bestCount)
+      ) {
+        dominantModelFamily = family;
+        bestTokens = stats.tokens;
+        bestCount = stats.count;
+      }
+    }
+
+    if (dominantModelFamily) {
+      for (const ev of events) {
+        if (ev.modelFamily === "checkpoint" && !ev.rawModel) {
+          ev.billingModelFamily = dominantModelFamily;
+        }
+      }
+    }
+
+    events.sort(
+      (a, b) =>
+        (a.stepIndex ?? Number.MAX_SAFE_INTEGER) -
+          (b.stepIndex ?? Number.MAX_SAFE_INTEGER) ||
+        a.timestampMs - b.timestampMs,
+    );
+
+    return events;
+  } catch {
+    return events;
   }
 }

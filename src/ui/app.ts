@@ -1049,7 +1049,7 @@ function renderTopbar(report: UsageReportPayload | null): string {
   const standaloneNavBtns =
     !IS_MCP_APP && report
       ? `
-      <button type="button" class="btn btn-compact" data-action="pick-folder" title="支持直接拖入或本地选择 ~/.gemini/antigravity 或 brain/ 目录切换数据">切换目录</button>
+      <label for="agy-folder-input" class="btn btn-compact" role="button" tabindex="0" data-action="pick-folder" title="支持直接拖入或本地选择 ~/.gemini/antigravity 或 brain/ 目录切换数据">切换目录</label>
       ${
         !isSnapshotMode
           ? '<button type="button" class="btn btn-compact btn-ghost" data-action="back-onboarding" title="返回首页引导页，重新选择本地目录或查看说明">返回首页</button>'
@@ -1133,13 +1133,13 @@ function renderOnboarding(): string {
               拖入 <code>${ANTIGRAVITY_DEFAULT_PATH}</code> 文件夹，或直接选择目录
             </p>
             <div class="dropzone-actions">
-              <button type="button" class="btn btn-primary btn-onboarding" data-action="pick-folder">选择 antigravity 目录</button>
+              <label for="agy-folder-input" class="btn btn-primary btn-onboarding" role="button" tabindex="0" data-action="pick-folder">选择 antigravity 目录</label>
               <button type="button" class="btn btn-secondary btn-onboarding" data-action="load-demo">查看示例</button>
             </div>
             <div class="dropzone-aux-links">
               <button type="button" class="aux-text-btn ${state.pathCopied ? "is-copied" : ""}" data-action="copy-path" data-variant="inline">${escapeHtml(copyBtnText)}</button>
               <span class="aux-dot" aria-hidden="true">·</span>
-              <button type="button" class="aux-text-btn" data-action="pick-file">读取单个 JSONL</button>
+              <label for="agy-file-input" class="aux-text-btn" role="button" tabindex="0" data-action="pick-file">读取单个 JSONL</label>
             </div>
             <p class="dropzone-footnote">
               系统弹窗若显示「上传」为浏览器固定文案，全程零网络发送，可断网验证。
@@ -1851,7 +1851,9 @@ function ensureStandaloneOverlayAndInputs(): {
     folderInput.type = "file";
     folderInput.multiple = true;
     folderInput.setAttribute("webkitdirectory", "");
-    folderInput.style.display = "none";
+    folderInput.setAttribute("directory", "");
+    folderInput.setAttribute("mozdirectory", "");
+    folderInput.className = "sr-file-input";
     document.body.appendChild(folderInput);
     folderInput.addEventListener("change", () => {
       if (folderInput?.files && folderInput.files.length > 0) {
@@ -1871,7 +1873,7 @@ function ensureStandaloneOverlayAndInputs(): {
     fileInput.type = "file";
     fileInput.accept = ".jsonl,application/jsonl,text/plain";
     fileInput.multiple = true;
-    fileInput.style.display = "none";
+    fileInput.className = "sr-file-input";
     document.body.appendChild(fileInput);
     fileInput.addEventListener("change", () => {
       if (fileInput?.files && fileInput.files.length > 0) {
@@ -2017,7 +2019,10 @@ function bindGlobalEvents(): void {
 
     if (action === "pick-folder" && !IS_MCP_APP) {
       const { folderInput } = ensureStandaloneOverlayAndInputs();
-      folderInput.click();
+      // Native <label for="agy-folder-input"> activates the file input directly (Safari-safe, avoids double dialog)
+      if (actionEl.tagName !== "LABEL") {
+        folderInput.click();
+      }
       return;
     }
 
@@ -2028,7 +2033,9 @@ function bindGlobalEvents(): void {
 
     if (action === "pick-file" && !IS_MCP_APP) {
       const { fileInput } = ensureStandaloneOverlayAndInputs();
-      fileInput.click();
+      if (actionEl.tagName !== "LABEL") {
+        fileInput.click();
+      }
       return;
     }
 
