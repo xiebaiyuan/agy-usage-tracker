@@ -17,7 +17,7 @@ import type {
   UsageEvent,
 } from "../core/types.ts";
 
-interface WebKitFileEntryLike {
+export interface WebKitFileEntryLike {
   isFile: boolean;
   isDirectory: boolean;
   name: string;
@@ -32,6 +32,24 @@ interface WebKitFileEntryLike {
       error?: (err: unknown) => void,
     ) => void;
   };
+  getDirectory?: (
+    path: string,
+    options: { create?: boolean },
+    success: (entry: WebKitFileEntryLike) => void,
+    error?: (err: unknown) => void,
+  ) => void;
+  getFile?: (
+    path: string,
+    options: { create?: boolean },
+    success: (entry: WebKitFileEntryLike) => void,
+    error?: (err: unknown) => void,
+  ) => void;
+}
+
+export interface CapturedDropPayload {
+  entries: WebKitFileEntryLike[];
+  files: File[];
+  rootLabel: string;
 }
 
 interface DiscoveredFile {
@@ -43,6 +61,12 @@ interface DiscoveredBatch {
   transcripts: DiscoveredFile[];
   dbFiles: DiscoveredFile[];
   walFiles: DiscoveredFile[];
+}
+
+interface ScanWalkContext {
+  errors: Set<string>;
+  droppedDirectoryCount: number;
+  totalEntriesRead: number;
 }
 
 export interface LocalImportResult {
@@ -161,92 +185,430 @@ export function extractConversationIdFromPath(
   return `session-${fallbackIndex + 1}`;
 }
 
-function readEntryAsFile(entry: WebKitFileEntryLike): Promise<File | null> {
+function getErrorName(err: unknown): string {
+  if (err && typeof err === "object" && "name" in err) {
+    const name = (err as { name?: unknown }).name;
+    if (typeof name === "string" && name.trim()) return name.trim();
+  }
+  if (err instanceof Error && err.name) return err.name;
+  return String(err || "UnknownError");
+}
+
+function isNotFoundError(err: unknown): boolean {
+  const name = getErrorName(err);
+  return name === "NotFoundError" || name === "TypeMismatchError";
+}
+
+function recordScanError(ctx: ScanWalkContext, err: unknown): void {
+  if (!isNotFoundError(err)) {
+    ctx.errors.add(getErrorName(err));
+  }
+}
+
+function readEntryAsFile(
+  entry: WebKitFileEntryLike,
+  ctx: ScanWalkContext,
+): Promise<File | null> {
   return new Promise((resolve) => {
     if (!entry.file) {
       resolve(null);
       return;
     }
-    entry.file(
-      (file) => resolve(file),
-      () => resolve(null),
-    );
+    try {
+      entry.file(
+        (file) => resolve(file),
+        (err) => {
+          recordScanError(ctx, err);
+          resolve(null);
+        },
+      );
+    } catch (err) {
+      recordScanError(ctx, err);
+      resolve(null);
+    }
+  });
+}
+
+function getChildDirectory(
+  dir: WebKitFileEntryLike,
+  name: string,
+  ctx: ScanWalkContext,
+): Promise<WebKitFileEntryLike | null> {
+  return new Promise((resolve) => {
+    if (!dir.getDirectory) {
+      resolve(null);
+      return;
+    }
+    try {
+      dir.getDirectory(
+        name,
+        { create: false },
+        (entry) => resolve(entry?.isDirectory ? entry : null),
+        (err) => {
+          recordScanError(ctx, err);
+          resolve(null);
+        },
+      );
+    } catch (err) {
+      recordScanError(ctx, err);
+      resolve(null);
+    }
+  });
+}
+
+function getChildFile(
+  dir: WebKitFileEntryLike,
+  name: string,
+  ctx: ScanWalkContext,
+): Promise<WebKitFileEntryLike | null> {
+  return new Promise((resolve) => {
+    if (!dir.getFile) {
+      resolve(null);
+      return;
+    }
+    try {
+      dir.getFile(
+        name,
+        { create: false },
+        (entry) => resolve(entry?.isFile ? entry : null),
+        (err) => {
+          recordScanError(ctx, err);
+          resolve(null);
+        },
+      );
+    } catch (err) {
+      recordScanError(ctx, err);
+      resolve(null);
+    }
   });
 }
 
 function readAllDirectoryEntries(
   entry: WebKitFileEntryLike,
+  ctx: ScanWalkContext,
 ): Promise<WebKitFileEntryLike[]> {
   return new Promise((resolve) => {
     if (!entry.createReader) {
       resolve([]);
       return;
     }
-    const reader = entry.createReader();
-    const collected: WebKitFileEntryLike[] = [];
-    const readBatch = (): void => {
-      reader.readEntries(
-        (batch) => {
-          if (!batch || batch.length === 0) {
-            resolve(collected);
-            return;
-          }
-          collected.push(...batch);
-          readBatch();
-        },
-        () => resolve(collected),
-      );
-    };
-    readBatch();
+    try {
+      const reader = entry.createReader();
+      const collected: WebKitFileEntryLike[] = [];
+      const readBatch = (): void => {
+        try {
+          reader.readEntries(
+            (batch) => {
+              if (!batch || batch.length === 0) {
+                resolve(collected);
+                return;
+              }
+              ctx.totalEntriesRead += batch.length;
+              collected.push(...batch);
+              readBatch();
+            },
+            (err) => {
+              recordScanError(ctx, err);
+              resolve(collected);
+            },
+          );
+        } catch (err) {
+          recordScanError(ctx, err);
+          resolve(collected);
+        }
+      };
+      readBatch();
+    } catch (err) {
+      recordScanError(ctx, err);
+      resolve([]);
+    }
   });
+}
+
+async function probeAntigravityDbFiles(
+  dirEntry: WebKitFileEntryLike,
+  dirPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+): Promise<void> {
+  const dbEntry = await getChildFile(dirEntry, "conversation_summaries.db", ctx);
+  if (dbEntry) {
+    const dbFile = await readEntryAsFile(dbEntry, ctx);
+    if (dbFile) {
+      out.dbFiles.push({
+        file: dbFile,
+        relativePath: `${dirPath}/conversation_summaries.db`,
+      });
+    }
+  }
+  const walEntry = await getChildFile(
+    dirEntry,
+    "conversation_summaries.db-wal",
+    ctx,
+  );
+  if (walEntry) {
+    const walFile = await readEntryAsFile(walEntry, ctx);
+    if (walFile) {
+      out.walFiles.push({
+        file: walFile,
+        relativePath: `${dirPath}/conversation_summaries.db-wal`,
+      });
+    }
+  }
+}
+
+function pushTranscriptDiscovered(
+  out: DiscoveredBatch,
+  file: File,
+  relativePath: string,
+  onScanUpdate?: (msg: string) => void,
+): void {
+  out.transcripts.push({ file, relativePath });
+  if (out.transcripts.length % 10 === 0) {
+    onScanUpdate?.(`已发现 ${out.transcripts.length} 个会话日志…`);
+  }
+}
+
+async function probeLogsDirForTranscript(
+  logsDir: WebKitFileEntryLike,
+  logsPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+  onScanUpdate?: (msg: string) => void,
+): Promise<boolean> {
+  const compact = await getChildFile(logsDir, "transcript.jsonl", ctx);
+  const target =
+    compact ?? (await getChildFile(logsDir, "transcript_full.jsonl", ctx));
+  if (!target) return false;
+  const file = await readEntryAsFile(target, ctx);
+  if (!file) return false;
+  pushTranscriptDiscovered(
+    out,
+    file,
+    `${logsPath}/${target.name}`,
+    onScanUpdate,
+  );
+  return true;
+}
+
+/**
+ * Explicitly probe a conversation directory for `.system_generated/logs/transcript.jsonl`
+ * (bypasses browsers whose `readEntries()` omits hidden dot-directories like `.system_generated`).
+ */
+async function probeConversationDir(
+  convEntry: WebKitFileEntryLike,
+  convPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+  onScanUpdate?: (msg: string) => void,
+): Promise<boolean> {
+  // 1. Standard Antigravity layout: <conv>/.system_generated/logs/transcript(.full).jsonl
+  const sysDir = await getChildDirectory(convEntry, ".system_generated", ctx);
+  if (sysDir) {
+    const logsDir = await getChildDirectory(sysDir, "logs", ctx);
+    if (
+      logsDir &&
+      (await probeLogsDirForTranscript(
+        logsDir,
+        `${convPath}/.system_generated/logs`,
+        out,
+        ctx,
+        onScanUpdate,
+      ))
+    ) {
+      return true;
+    }
+  }
+
+  // 2. Direct logs/ subfolder: <conv>/logs/transcript(.full).jsonl
+  const directLogs = await getChildDirectory(convEntry, "logs", ctx);
+  if (
+    directLogs &&
+    (await probeLogsDirForTranscript(
+      directLogs,
+      `${convPath}/logs`,
+      out,
+      ctx,
+      onScanUpdate,
+    ))
+  ) {
+    return true;
+  }
+
+  // 3. Flat conversation folder: <conv>/transcript(.full).jsonl
+  return probeLogsDirForTranscript(convEntry, convPath, out, ctx, onScanUpdate);
+}
+
+async function scanBrainDirectory(
+  brainEntry: WebKitFileEntryLike,
+  brainPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+  onScanUpdate?: (msg: string) => void,
+): Promise<void> {
+  const children = await readAllDirectoryEntries(brainEntry, ctx);
+  for (const child of children) {
+    const childPath = `${brainPath}/${child.name}`;
+    if (child.isDirectory) {
+      if (child.name.startsWith(".") && child.name !== ".system_generated") {
+        continue;
+      }
+      const foundDirect = await probeConversationDir(
+        child,
+        childPath,
+        out,
+        ctx,
+        onScanUpdate,
+      );
+      if (!foundDirect) {
+        await walkEntry(child, brainPath, out, ctx, onScanUpdate);
+      }
+    } else if (child.isFile && isTranscriptPath(childPath)) {
+      const file = await readEntryAsFile(child, ctx);
+      if (file) {
+        pushTranscriptDiscovered(out, file, childPath, onScanUpdate);
+      }
+    }
+  }
 }
 
 async function walkEntry(
   entry: WebKitFileEntryLike,
   parentPath: string,
   out: DiscoveredBatch,
+  ctx: ScanWalkContext,
   onScanUpdate?: (msg: string) => void,
 ): Promise<void> {
   const currentPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
 
   if (entry.isFile) {
     if (isConversationDbPath(currentPath)) {
-      const file = await readEntryAsFile(entry);
+      const file = await readEntryAsFile(entry, ctx);
       if (file) {
         out.dbFiles.push({ file, relativePath: currentPath });
       }
       return;
     }
     if (isConversationDbWalPath(currentPath)) {
-      const file = await readEntryAsFile(entry);
+      const file = await readEntryAsFile(entry, ctx);
       if (file) {
         out.walFiles.push({ file, relativePath: currentPath });
       }
       return;
     }
-    if (isTranscriptPath(currentPath) || (!parentPath && isSingleJsonlFile(currentPath))) {
-      const file = await readEntryAsFile(entry);
+    if (
+      isTranscriptPath(currentPath) ||
+      (!parentPath && isSingleJsonlFile(currentPath))
+    ) {
+      const file = await readEntryAsFile(entry, ctx);
       if (file) {
-        out.transcripts.push({ file, relativePath: currentPath });
-        if (out.transcripts.length % 10 === 0) {
-          onScanUpdate?.(`已发现 ${out.transcripts.length} 个会话日志…`);
-        }
+        pushTranscriptDiscovered(out, file, currentPath, onScanUpdate);
       }
     }
     return;
   }
 
   if (entry.isDirectory) {
-    // Skip clearly unrelated heavy directories if user drops a broader folder
+    // Skip clearly unrelated heavy directories when recursing inside a broader folder
     const lowerName = entry.name.toLowerCase();
     if (parentPath && SKIP_SUBDIR_NAMES.has(lowerName)) {
       return;
     }
-    const children = await readAllDirectoryEntries(entry);
+    const children = await readAllDirectoryEntries(entry, ctx);
+    let sawHiddenSysDir = false;
     for (const child of children) {
-      await walkEntry(child, currentPath, out, onScanUpdate);
+      if (child.name === ".system_generated") {
+        sawHiddenSysDir = true;
+      }
+      await walkEntry(child, currentPath, out, ctx, onScanUpdate);
+    }
+    // Safety net: if readEntries() hid `.system_generated`, explicitly probe it
+    if (!sawHiddenSysDir && lowerName !== ".system_generated") {
+      const hiddenSysDir = await getChildDirectory(
+        entry,
+        ".system_generated",
+        ctx,
+      );
+      if (hiddenSysDir) {
+        await walkEntry(hiddenSysDir, currentPath, out, ctx, onScanUpdate);
+      }
     }
   }
+}
+
+/**
+ * Smart entry scanner for top-level dropped items:
+ * - `.gemini` -> explicitly jumps into `antigravity/`
+ * - `antigravity` (or any dir containing `brain/`) -> explicitly reads DB/WAL + scans ONLY `brain/`
+ * - `brain` -> scans each conversation subdir via fast explicit `.system_generated/logs/transcript.jsonl` probing
+ * - Single conversation dir -> probes `.system_generated/logs/transcript.jsonl` first, then falls back to walkEntry
+ */
+async function scanDroppedRootEntry(
+  entry: WebKitFileEntryLike,
+  parentPath: string,
+  out: DiscoveredBatch,
+  ctx: ScanWalkContext,
+  onScanUpdate?: (msg: string) => void,
+): Promise<void> {
+  const currentPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+
+  if (entry.isFile) {
+    await walkEntry(entry, parentPath, out, ctx, onScanUpdate);
+    return;
+  }
+
+  if (!entry.isDirectory) return;
+
+  if (!parentPath) {
+    ctx.droppedDirectoryCount += 1;
+  }
+
+  const lowerName = entry.name.toLowerCase();
+
+  // 1. Dropped ~/.gemini -> jump directly into antigravity/
+  if (lowerName === ".gemini") {
+    const agyDir = await getChildDirectory(entry, "antigravity", ctx);
+    if (agyDir) {
+      await scanDroppedRootEntry(agyDir, currentPath, out, ctx, onScanUpdate);
+      return;
+    }
+  }
+
+  // 2. Dropped ~/.gemini/antigravity (or any wrapper containing brain/)
+  const brainDir = await getChildDirectory(entry, "brain", ctx);
+  if (brainDir) {
+    await probeAntigravityDbFiles(entry, currentPath, out, ctx);
+    await scanBrainDirectory(
+      brainDir,
+      `${currentPath}/${brainDir.name}`,
+      out,
+      ctx,
+      onScanUpdate,
+    );
+    return;
+  }
+
+  // 3. Dropped brain/ directly
+  if (lowerName === "brain") {
+    await scanBrainDirectory(entry, currentPath, out, ctx, onScanUpdate);
+    return;
+  }
+
+  // 4. Dropped a single conversation dir or custom folder: probe direct paths first
+  await probeAntigravityDbFiles(entry, currentPath, out, ctx);
+  const foundDirect = await probeConversationDir(
+    entry,
+    currentPath,
+    out,
+    ctx,
+    onScanUpdate,
+  );
+  if (foundDirect) {
+    return;
+  }
+
+  // 5. Fallback to general recursive directory traversal (handles environments without getDirectory)
+  await walkEntry(entry, parentPath, out, ctx, onScanUpdate);
 }
 
 async function parseDiscoveredFiles(
@@ -364,8 +726,49 @@ async function parseDiscoveredFiles(
   };
 }
 
-export async function parseDroppedDataTransfer(
-  dataTransfer: DataTransfer,
+/**
+ * Synchronously snapshot a browser `DataTransfer` inside the `drop` event handler
+ * BEFORE any async scheduling or DOM re-render clears `dataTransfer.items`.
+ */
+export function captureDroppedDataTransfer(
+  dataTransfer: DataTransfer | null | undefined,
+): CapturedDropPayload {
+  const entries: WebKitFileEntryLike[] = [];
+  const items = dataTransfer?.items;
+  if (items && items.length > 0) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] as DataTransferItem & {
+        webkitGetAsEntry?: () => WebKitFileEntryLike | null;
+      };
+      try {
+        const entry = item.webkitGetAsEntry?.();
+        if (entry) {
+          entries.push(entry);
+        }
+      } catch {
+        // Ignore non-file drag items
+      }
+    }
+  }
+
+  const files = dataTransfer?.files ? Array.from(dataTransfer.files) : [];
+
+  let rootLabel = "本地拖入目录";
+  if (entries.length > 0) {
+    rootLabel =
+      entries.length === 1
+        ? entries[0].name
+        : `${entries[0].name} 等 ${entries.length} 项`;
+  } else if (files.length > 0) {
+    const firstRel = files[0].webkitRelativePath || files[0].name;
+    rootLabel = firstRel.split("/")[0] || firstRel;
+  }
+
+  return { entries, files, rootLabel };
+}
+
+export async function parseCapturedDrop(
+  captured: CapturedDropPayload,
   onProgress?: (msg: string) => void,
 ): Promise<LocalImportResult> {
   const batch: DiscoveredBatch = {
@@ -373,47 +776,62 @@ export async function parseDroppedDataTransfer(
     dbFiles: [],
     walFiles: [],
   };
-  let rootLabel = "本地拖入目录";
+  const ctx: ScanWalkContext = {
+    errors: new Set<string>(),
+    droppedDirectoryCount: 0,
+    totalEntriesRead: 0,
+  };
 
-  const items = dataTransfer.items;
-  if (items && items.length > 0) {
-    const entries: WebKitFileEntryLike[] = [];
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i] as DataTransferItem & {
-        webkitGetAsEntry?: () => WebKitFileEntryLike | null;
-      };
-      const entry = item.webkitGetAsEntry?.();
-      if (entry) {
-        entries.push(entry);
-      }
-    }
-
-    if (entries.length > 0) {
-      rootLabel =
-        entries.length === 1 ? entries[0].name : `${entries[0].name} 等 ${entries.length} 项`;
-      onProgress?.(`正在扫描 ${rootLabel}…`);
-      for (const entry of entries) {
-        await walkEntry(entry, "", batch, onProgress);
-      }
+  if (captured.entries.length > 0) {
+    onProgress?.(`正在扫描 ${captured.rootLabel}…`);
+    for (const entry of captured.entries) {
+      await scanDroppedRootEntry(entry, "", batch, ctx, onProgress);
     }
   }
 
-  // Fallback to dataTransfer.files when webkitGetAsEntry is unavailable
-  if (
-    batch.transcripts.length === 0 &&
-    dataTransfer.files &&
-    dataTransfer.files.length > 0
-  ) {
-    return parseFileList(dataTransfer.files, onProgress);
+  // Fallback to captured.files only when webkitGetAsEntry was unavailable
+  // OR when standalone JSONL files were dropped directly.
+  if (batch.transcripts.length === 0 && captured.files.length > 0) {
+    const hasUsableJsonl = captured.files.some((f) => {
+      const rel = f.webkitRelativePath || f.name;
+      return isTranscriptPath(rel) || isSingleJsonlFile(rel);
+    });
+    if (captured.entries.length === 0 || hasUsableJsonl) {
+      return parseFileList(captured.files, onProgress);
+    }
   }
 
   if (batch.transcripts.length === 0) {
+    const isFileProtocol =
+      typeof window !== "undefined" && window.location?.protocol === "file:";
+    if (ctx.errors.size > 0) {
+      const errNames = [...ctx.errors].join(" / ");
+      throw new Error(
+        `浏览器安全限制阻止了拖拽读取该目录（${errNames}）。请改点「本地读取 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。`,
+      );
+    }
+    if (
+      isFileProtocol &&
+      ctx.droppedDirectoryCount > 0 &&
+      ctx.totalEntriesRead === 0
+    ) {
+      throw new Error(
+        "浏览器安全限制阻止了在 file:// 本地页面中拖拽读取该目录（读取到 0 项）。请改点「本地读取 antigravity 目录」按钮读取，或使用在线版 / 双击 Open-Usage-Tracker.command 打开。",
+      );
+    }
     throw new Error(
       "未找到 transcript.jsonl 文件。请拖入 ~/.gemini/antigravity、~/.gemini/antigravity/brain 目录或单个 transcript.jsonl 文件。",
     );
   }
 
-  return parseDiscoveredFiles(batch, rootLabel, onProgress);
+  return parseDiscoveredFiles(batch, captured.rootLabel, onProgress);
+}
+
+export async function parseDroppedDataTransfer(
+  dataTransfer: DataTransfer,
+  onProgress?: (msg: string) => void,
+): Promise<LocalImportResult> {
+  return parseCapturedDrop(captureDroppedDataTransfer(dataTransfer), onProgress);
 }
 
 export async function parseFileList(

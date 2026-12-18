@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -13,8 +14,10 @@ import {
   renderHeatmapHtml,
 } from "../src/ui/charts.ts";
 import {
+  captureDroppedDataTransfer,
   createDemoSnapshotBundle,
   extractConversationIdFromPath,
+  parseCapturedDrop,
 } from "../src/ui/drag-drop.ts";
 import {
   escapeHtml,
@@ -446,5 +449,189 @@ describe("ui helpers: format, drag-drop, demo bundle, and HTML escaping", () => 
     );
     assert.ok(!drillHtml.includes("<img src=x"), "HTML tags in titles must be escaped");
     assert.ok(drillHtml.includes("&lt;img src=x onerror=alert(1)&gt;"));
+  });
+
+  it("handles dropped directories when readEntries hides .system_generated, when DataTransfer clears async, and surfaces SecurityError", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-drop-test-"));
+    try {
+      // Build a tiny real SQLite DB to test DB + brain fast-path resolution
+      const dbPath = path.join(tmpDir, "conversation_summaries.db");
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          workspace_uris TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          agent_name TEXT,
+          step_count INTEGER,
+          last_modified_time TEXT
+        );
+        INSERT INTO conversation_summaries VALUES (
+          'conv-drop-001',
+          '拖拽直达测试会话',
+          '["file:///Users/dev/workspace/github/drop-target-repo"]',
+          '',
+          0,
+          '',
+          5,
+          '2026-12-18T03:00:00Z'
+        );
+      `);
+      db.close();
+      const dbBytes = new Uint8Array(fs.readFileSync(dbPath));
+
+      const transcriptContent = JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        model: "gemini-4-neon-high",
+        input_tokens: 3000,
+        cache_read_tokens: 12000,
+        output_tokens: 400,
+        created_at: "2026-12-18T03:00:00Z",
+      });
+
+      const makeNotFound = () => {
+        const err = new Error("not found");
+        err.name = "NotFoundError";
+        return err;
+      };
+
+      const makeMockFileEntry = (name, content) => ({
+        isFile: true,
+        isDirectory: false,
+        name,
+        file: (ok) => ok(new File([content], name)),
+      });
+
+      /**
+       * Mock directory whose `readEntries()` deliberately hides dot-entries
+       * (simulating browsers that omit `.system_generated`), while `getDirectory`/`getFile`
+       * resolve explicit child names.
+       */
+      const makeMockDirEntry = (name, childrenMap, { onReadEntries } = {}) => ({
+        isFile: false,
+        isDirectory: true,
+        name,
+        createReader: () => {
+          let consumed = false;
+          return {
+            readEntries: (ok, fail) => {
+              if (onReadEntries) {
+                onReadEntries(ok, fail);
+                return;
+              }
+              if (consumed) {
+                ok([]);
+                return;
+              }
+              consumed = true;
+              const visible = Object.values(childrenMap).filter(
+                (entry) => !entry.name.startsWith("."),
+              );
+              ok(visible);
+            },
+          };
+        },
+        getDirectory: (childName, _opts, ok, fail) => {
+          const hit = childrenMap[childName];
+          if (hit && hit.isDirectory) ok(hit);
+          else fail?.(makeNotFound());
+        },
+        getFile: (childName, _opts, ok, fail) => {
+          const hit = childrenMap[childName];
+          if (hit && hit.isFile) ok(hit);
+          else fail?.(makeNotFound());
+        },
+      });
+
+      const forbiddenSibling = makeMockDirEntry(
+        "plugin_data",
+        {},
+        {
+          onReadEntries: () => {
+            throw new Error("should not scan unrelated sibling directories under antigravity/");
+          },
+        },
+      );
+
+      const logsDir = makeMockDirEntry("logs", {
+        "transcript.jsonl": makeMockFileEntry("transcript.jsonl", transcriptContent),
+      });
+      const hiddenSysDir = makeMockDirEntry(".system_generated", {
+        logs: logsDir,
+      });
+      const convDir = makeMockDirEntry("conv-drop-001", {
+        ".system_generated": hiddenSysDir,
+      });
+      const brainDir = makeMockDirEntry("brain", {
+        "conv-drop-001": convDir,
+      });
+      const antigravityDir = makeMockDirEntry("antigravity", {
+        "conversation_summaries.db": makeMockFileEntry("conversation_summaries.db", dbBytes),
+        brain: brainDir,
+        plugin_data: forbiddenSibling,
+      });
+
+      // 1. Simulate browser DataTransfer whose items get cleared right after drop returns
+      const mutableItems = [{ webkitGetAsEntry: () => antigravityDir }];
+      const mutableFiles = [new File([], "antigravity")];
+      const fakeDataTransfer = {
+        items: mutableItems,
+        files: mutableFiles,
+      };
+
+      const captured = captureDroppedDataTransfer(fakeDataTransfer);
+      // Browser clears DataTransfer synchronously after drop event tick
+      mutableItems.length = 0;
+      mutableFiles.length = 0;
+
+      const parsedAntigravity = await parseCapturedDrop(captured);
+      assert.equal(parsedAntigravity.diagnostics.dbLoaded, true);
+      assert.equal(parsedAntigravity.diagnostics.dbWarning, undefined);
+      assert.equal(parsedAntigravity.events.length, 1);
+      assert.equal(parsedAntigravity.conversations.length, 1);
+      assert.equal(parsedAntigravity.conversations[0].title, "拖拽直达测试会话");
+      assert.equal(parsedAntigravity.conversations[0].workspace, "drop-target-repo");
+
+      // 2. Dropping a single conversation directory where readEntries hides .system_generated
+      const singleConvCaptured = captureDroppedDataTransfer({
+        items: [{ webkitGetAsEntry: () => convDir }],
+        files: [],
+      });
+      const parsedSingleConv = await parseCapturedDrop(singleConvCaptured);
+      assert.equal(parsedSingleConv.events.length, 1);
+      assert.equal(parsedSingleConv.conversations[0].conversationId, "conv-drop-001");
+
+      // 3. Browser SecurityError during readEntries surfaces a clear actionable error
+      const blockedDir = makeMockDirEntry(
+        "antigravity",
+        {},
+        {
+          onReadEntries: (_ok, fail) => {
+            const err = new Error("Operation is insecure");
+            err.name = "SecurityError";
+            fail(err);
+          },
+        },
+      );
+      const blockedCaptured = captureDroppedDataTransfer({
+        items: [{ webkitGetAsEntry: () => blockedDir }],
+        files: [new File([], "antigravity")],
+      });
+      await assert.rejects(
+        () => parseCapturedDrop(blockedCaptured),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.ok(err.message.includes("SecurityError"), err.message);
+          assert.ok(err.message.includes("浏览器安全限制"), err.message);
+          assert.ok(err.message.includes("Open-Usage-Tracker.command"), err.message);
+          return true;
+        },
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -41,8 +41,9 @@ import {
   renderTrendChart,
 } from "./charts.ts";
 import {
+  captureDroppedDataTransfer,
   createDemoSnapshotBundle,
-  parseDroppedDataTransfer,
+  parseCapturedDrop,
   parseFileList,
 } from "./drag-drop.ts";
 import {
@@ -1854,9 +1855,9 @@ function ensureStandaloneOverlayAndInputs(): {
     document.body.appendChild(folderInput);
     folderInput.addEventListener("change", () => {
       if (folderInput?.files && folderInput.files.length > 0) {
-        const files = folderInput.files;
-        void importLocalSource((onProgress) => parseFileList(files, onProgress));
+        const files = Array.from(folderInput.files);
         folderInput.value = "";
+        void importLocalSource((onProgress) => parseFileList(files, onProgress));
       }
     });
   }
@@ -1874,9 +1875,9 @@ function ensureStandaloneOverlayAndInputs(): {
     document.body.appendChild(fileInput);
     fileInput.addEventListener("change", () => {
       if (fileInput?.files && fileInput.files.length > 0) {
-        const files = fileInput.files;
-        void importLocalSource((onProgress) => parseFileList(files, onProgress));
+        const files = Array.from(fileInput.files);
         fileInput.value = "";
+        void importLocalSource((onProgress) => parseFileList(files, onProgress));
       }
     });
   }
@@ -1915,9 +1916,9 @@ function ensureStandaloneOverlayAndInputs(): {
       dragDepth = 0;
       overlay.classList.remove("is-active");
       if (e.dataTransfer) {
-        const dt = e.dataTransfer;
+        const captured = captureDroppedDataTransfer(e.dataTransfer);
         void importLocalSource((onProgress) =>
-          parseDroppedDataTransfer(dt, onProgress),
+          parseCapturedDrop(captured, onProgress),
         );
       }
     });
